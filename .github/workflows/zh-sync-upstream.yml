@@ -94,8 +94,10 @@ jobs:
           Write-Host $out
           $line = ($out -split "`n" | Where-Object { $_ -match "未汉化" } | Select-Object -First 1)
           if ($line) { "missing=$($line.Trim())" >> $env:GITHUB_OUTPUT }
-          # 清单同时留在工作区，下面会贴进 Release 说明
-          if (Test-Path 未翻译清单.txt) { Copy-Item 未翻译清单.txt .zh-missing.txt -Force }
+          # 清单放到 runner 临时目录，别污染工作区（否则会被 git add -A 一起提交）
+          if (Test-Path 未翻译清单.txt) {
+            Copy-Item 未翻译清单.txt (Join-Path $env:RUNNER_TEMP "zh-missing.txt") -Force
+          }
 
       - name: 校验整段翻译规则
         if: steps.check.outputs.updated == 'true'
@@ -109,7 +111,7 @@ jobs:
         run: |
           git config user.name  "LTL-GZS"
           git config user.email "LTL-GZS@users.noreply.github.com"
-          git add -A
+          git add -A -- . ":(exclude)node_modules" ":(exclude)dist" ":(exclude)src-tauri/target"
           if (git diff --cached --quiet) {
             Write-Host "没有文件变化，跳过提交。"
           } else {
@@ -122,34 +124,52 @@ jobs:
         if: steps.check.outputs.updated == 'true'
         run: npm run tauri build
 
-      - name: 收集待译清单
+      - name: 整理产物名称
         if: steps.check.outputs.updated == 'true'
         id: notes
         shell: pwsh
         run: |
           $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           "version=$v" >> $env:GITHUB_OUTPUT
-          $body = @"
-          跟随上游 v$v 自动构建。
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          $portable = "src-tauri/target/release/minivi-launcher.exe"
+          $dir = $env:RUNNER_TEMP
+          Copy-Item $setup.FullName    (Join-Path $dir "MiniXS-Launcher-$v-setup.exe")    -Force
+          Copy-Item $portable          (Join-Path $dir "MiniXS-Launcher-$v-portable.exe") -Force
+          "dir=$dir" >> $env:GITHUB_OUTPUT
 
-          - 安装版：MiniXS-Launcher-$v-setup.exe
-          - 绿色版：MiniXS-Launcher-$v-portable.exe
-
-          本版汉化词条已随上游同步，自检结果见下面的「汉化自检」段落。
-          "@
-          $body | Out-File -FilePath .zh-release-body.md -Encoding utf8
+      - name: 写 Release 说明
+        if: steps.check.outputs.updated == 'true'
+        shell: pwsh
+        run: |
+          $v = "${{ steps.notes.outputs.version }}"
+          $fence = '```'
+          $lines = @(
+            "跟随上游 v$v 自动构建。",
+            "",
+            "- 安装版：MiniXS-Launcher-$v-setup.exe",
+            "- 绿色版：MiniXS-Launcher-$v-portable.exe",
+            "",
+            "本版按上游最新源码重新打了一遍汉化注入点。"
+          )
           $missing = "${{ steps.scan.outputs.missing }}"
           if ($missing) {
-            "`n**汉化自检**：$missing（新增英文仍显示英文，把下列清单发给助手即可补齐）" |
-              Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
-            if (Test-Path .zh-missing.txt) {
-              "`n<details><summary>未翻译清单</summary>`n`n``````" |
-                Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
-              Get-Content .zh-missing.txt -TotalCount 200 |
-                Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
-              "``````n</details>" | Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
+            $lines += ""
+            $lines += "**汉化自检**：$missing"
+            $lines += "（新增英文会暂时保持英文，把下面清单发给助手即可补齐词条）"
+            $missingFile = Join-Path $env:RUNNER_TEMP "zh-missing.txt"
+            if (Test-Path $missingFile) {
+              $lines += ""
+              $lines += "<details><summary>未翻译清单</summary>"
+              $lines += ""
+              $lines += $fence
+              $lines += (Get-Content $missingFile -TotalCount 200)
+              $lines += $fence
+              $lines += "</details>"
             }
           }
+          $out = Join-Path $env:RUNNER_TEMP "zh-release-body.md"
+          [System.IO.File]::WriteAllText($out, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
       - name: 发布 Release
         if: steps.check.outputs.updated == 'true'
@@ -157,18 +177,19 @@ jobs:
         with:
           tag_name: v${{ steps.notes.outputs.version }}-zh
           name: MiniXS Launcher 简体中文版 v${{ steps.notes.outputs.version }}
-          body_path: .zh-release-body.md
+          body_path: ${{ runner.temp }}/zh-release-body.md
           files: |
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/minivi-launcher.exe
+            ${{ runner.temp }}/MiniXS-Launcher-${{ steps.notes.outputs.version }}-setup.exe
+            ${{ runner.temp }}/MiniXS-Launcher-${{ steps.notes.outputs.version }}-portable.exe
           fail_on_unmatched_files: true
 
       - name: 汇总到运行页
         if: steps.check.outputs.updated == 'true'
         shell: pwsh
         run: |
-          @"
-          ### 已同步到上游 v${{ steps.check.outputs.upstream }}
-          - 汉化自检：${{ steps.scan.outputs.missing }}
-          - Release：v${{ steps.notes.outputs.version }}-zh
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $s = @(
+            "### 已同步到上游 v${{ steps.check.outputs.upstream }}",
+            "- 汉化自检：${{ steps.scan.outputs.missing }}",
+            "- Release：v${{ steps.notes.outputs.version }}-zh"
+          ) -join "`n"
+          [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $s + "`n", (New-Object System.Text.UTF8Encoding($false)))
