@@ -77,7 +77,7 @@ if (Test-Path -LiteralPath $zhReadme) {
 # 5) .gitignore 补回汉化工程自己的忽略项（robocopy 会用上游的覆盖掉）
 $gi = Join-Path $root ".gitignore"
 $giText = Get-Content -LiteralPath $gi -Raw
-$extra = @(".tmp/", "未翻译清单.txt")
+$extra = @(".tmp/", "未翻译清单.txt", ".zh-*")
 $need = $extra | Where-Object { $giText -split "`r?`n" -notcontains $_ }
 if ($need) {
   $giText = $giText.TrimEnd() + "`n" + ($need -join "`n") + "`n"

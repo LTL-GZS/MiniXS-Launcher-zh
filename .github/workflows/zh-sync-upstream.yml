@@ -159,12 +159,19 @@ jobs:
             $lines += "（新增英文会暂时保持英文，把下面清单发给助手即可补齐词条）"
             $missingFile = Join-Path $env:RUNNER_TEMP "zh-missing.txt"
             if (Test-Path $missingFile) {
+              # 过滤纯 CSS 类名噪声（全小写连字符，如 "lab-badge warn"），只留像人话的条目
+              $noise = '^[a-z0-9_:\-]+( [a-z0-9_:\-]+)*$'
+              $items = Get-Content $missingFile |
+                Where-Object { $_ -and $_ -notmatch '^=|^扫描时间|^源码文件|^候选英文串|^词典词条|^$' } |
+                Where-Object { $_ -notmatch $noise }
+              $dropped = (Get-Content $missingFile).Count - $items.Count
               $lines += ""
               $lines += "<details><summary>未翻译清单</summary>"
               $lines += ""
               $lines += $fence
-              $lines += (Get-Content $missingFile -TotalCount 200)
+              $lines += ($items | Select-Object -First 120)
               $lines += $fence
+              $lines += "另有 $dropped 行是 CSS 类名/参数噪声，已省略。"
               $lines += "</details>"
             }
           }
