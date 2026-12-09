@@ -981,7 +981,13 @@
     "Check GPU Playability %": "看看你的显卡能不能玩",
     "Open playability.minixs.dev": "打开 playability.minixs.dev",
     "Install / Repair D3D12 Agility SDK": "安装 / 修复 D3D12 Agility SDK",
-    "Paste invite key (mxs_t_... or mvi_t_...)": "粘贴邀请码（mxs_t_... 或 mvi_t_...）"
+    "Paste invite key (mxs_t_... or mvi_t_...)": "粘贴邀请码（mxs_t_... 或 mvi_t_...）",
+    "Custom settings & mods are temporarily bypassed for clean Lab reports (": "为了让实验报告干净，本次运行会临时跳过自定义设置与模组（",
+    "Temporarily disables physical controllers until coexistence ships. Enable for Keyboard + Mouse (": "暂时禁用实体手柄（与游戏共存的问题还没解决）。键鼠玩家请启用（",
+    "Your GPU/RAM/OS specs (": "你的显卡 / 内存 / 系统信息（",
+    "}. Share an anonymized performance log (no usernames or file paths) so we can fix it faster.": "}。分享一份匿名性能日志（不含用户名和文件路径），方便我们更快定位问题。",
+    "Settings → GPU Adapter": "设置 → 显卡选择",
+    "none (fails)": "无（失败）"
   },
   "patterns": [
     [

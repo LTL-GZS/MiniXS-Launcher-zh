@@ -16,6 +16,10 @@ const DICT = path.join(SRC, "i18n", "zh-cn.json");
 const dict = JSON.parse(fs.readFileSync(DICT, "utf8"));
 const keys = new Set(Object.keys(dict.strings ?? {}));
 const patterns = (dict.patterns ?? []).map(([p, r]) => [new RegExp(p), r]);
+// 整段替换（blocks）的前缀：长段落里被 <strong>/<code> 切开的碎片由整段翻译负责，不算漏翻
+const norm0 = (s) => s.replace(/\s+/g, " ").trim();
+const blockTexts = (dict.blocks ?? []).map((b) => norm0(b.startsWith));
+const inBlock = (s) => blockTexts.some((b) => b.includes(s));
 
 const files = [];
 (function walk(dir) {
@@ -67,7 +71,7 @@ for (const f of files) {
 const missing = [];
 let covered = 0;
 for (const [text, where] of found) {
-  if (keys.has(text) || patterns.some(([re]) => re.test(text))) covered++;
+  if (keys.has(text) || patterns.some(([re]) => re.test(text)) || inBlock(text)) covered++;
   else missing.push({ text, where: [...where] });
 }
 
