@@ -1,4 +1,4 @@
-# 同步上游最新代码，同时保留汉化
+﻿# 同步上游最新代码，同时保留汉化
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\zh-sync.ps1
 param(
   [string]$Repo = "Androtim/MiniXS-Launcher",
@@ -24,13 +24,19 @@ robocopy $src $root /E /XD node_modules dist target /NFL /NDL /NJH /NJS /NP | Ou
 
 Write-Host "[3/3] 重新打上汉化注入点..."
 
+# 写文件统一用「无 BOM 的 UTF-8」：vite 读 package.json 时遇到 BOM 会直接报错
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+function Write-Text($path, $text) {
+  [System.IO.File]::WriteAllText($path, $text, $Utf8NoBom)
+}
+
 # 1) index.html 引入语言层
 $idx = Join-Path $root "index.html"
 $html = Get-Content -LiteralPath $idx -Raw
 if ($html -notmatch "i18n/zh-cn\.ts") {
   $html = $html -replace '<html lang="en"', '<html lang="zh-CN"'
   $html = $html -replace '(\s*)(<script type="module" src="/src/main\.tsx"></script>)', "`$1<script type=`"module`" src=`"/src/i18n/zh-cn.ts`"></script>`$1`$2"
-  Set-Content -LiteralPath $idx -Value $html -NoNewline -Encoding utf8
+  Write-Text $idx $html
   Write-Host "      index.html 已注入"
 }
 
@@ -39,7 +45,7 @@ $ts = Join-Path $root "tsconfig.json"
 $cfg = Get-Content -LiteralPath $ts -Raw
 if ($cfg -notmatch "resolveJsonModule") {
   $cfg = $cfg -replace '("skipLibCheck":\s*true,)', "`$1`n    `"resolveJsonModule`": true,"
-  Set-Content -LiteralPath $ts -Value $cfg -NoNewline -Encoding utf8
+  Write-Text $ts $cfg
   Write-Host "      tsconfig.json 已开启 resolveJsonModule"
 }
 
@@ -50,7 +56,7 @@ if (-not $pkg.scripts.PSObject.Properties.Name.Contains("zh:scan")) {
   $pkg.scripts | Add-Member -NotePropertyName "zh:scan" -NotePropertyValue "node scripts/zh-scan.mjs"
   $pkg.scripts | Add-Member -NotePropertyName "zh:add"  -NotePropertyValue "node scripts/zh-scan.mjs --add"
   $pkg.scripts | Add-Member -NotePropertyName "zh:build" -NotePropertyValue "node scripts/zh-scan.mjs && tauri build"
-  $pkg | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $pj -Encoding utf8
+  Write-Text $pj ($pkg | ConvertTo-Json -Depth 20)
   Write-Host "      package.json 已补 zh:scan / zh:add / zh:build"
 }
 

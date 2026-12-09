@@ -8,9 +8,12 @@
  */
 import zh from "./zh-cn.json";
 
+type Block = { sel: string; startsWith: string; html: string };
+
 type Dict = {
   strings?: Record<string, string>;
   patterns?: Array<[string, string]>;
+  blocks?: Block[];
 };
 
 const data = zh as unknown as Dict;
@@ -19,6 +22,8 @@ const compiled: Array<[RegExp, string]> = (data.patterns ?? []).map(([p, r]) => 
   new RegExp(p),
   r,
 ]);
+/** 整段替换：长段落里夹着 <code>/<strong>，逐片段翻译语序会乱，按整块重写 */
+const blocks: Block[] = data.blocks ?? [];
 
 const SKIP_TAGS = new Set([
   "SCRIPT",
@@ -104,6 +109,28 @@ function walk(root: Node) {
 
 let installed = false;
 
+/** 整段替换：命中 startsWith 就把整个元素的 innerHTML 换掉（只做一次/元素） */
+function applyBlocks() {
+  if (!blocks.length || !document.body) return;
+  for (const b of blocks) {
+    let list: NodeListOf<Element>;
+    try {
+      list = document.body.querySelectorAll(b.sel);
+    } catch {
+      continue;
+    }
+    list.forEach((el) => {
+      if (el.hasAttribute("data-zh-block")) return;
+      const text = normalize(el.textContent || "");
+      if (!text.startsWith(b.startsWith)) return;
+      el.innerHTML = b.html;
+      el.setAttribute("data-zh-block", "");
+      // 内容已经是成品中文，别再让逐段词条二次改写（避免把 NVIDIA DLSS & Frame Gen SDK 这类专名拆开）
+      el.setAttribute("data-no-zh", "");
+    });
+  }
+}
+
 /** 中文排版微调：按钮等短控件里中文不要按字竖排 */
 function injectStyle() {
   const css = `
@@ -125,6 +152,7 @@ export function install() {
 
   const apply = () => {
     if (document.body) walk(document.body);
+    applyBlocks();
     const t = translate(document.title);
     if (t) document.title = t;
   };
@@ -145,6 +173,7 @@ export function install() {
         rec.addedNodes.forEach((n) => walk(n));
       }
     }
+    applyBlocks();
   });
 
   const start = () => {

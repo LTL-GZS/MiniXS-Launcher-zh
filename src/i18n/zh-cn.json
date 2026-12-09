@@ -969,7 +969,19 @@
     "winmm.dll proxy blocks PortWatch Lab run": "winmm.dll 代理会干扰 PortWatch 跑分",
     "· PresentMon CSV Ready": "· PresentMon CSV 已就绪",
     "· trimmed in-world CSV": "· 已裁剪为游戏内 CSV",
-    "— including PresentMon (.csv) or CapFrameX (.json) captures, 1% Low FPS, VRAM & RAM in GB, and 4K evidence verification.": "— 包括 PresentMon（.csv）或 CapFrameX（.json）采集、1% Low 帧率、以 GB 计的显存与内存，以及 4K 证据校验。"
+    "— including PresentMon (.csv) or CapFrameX (.json) captures, 1% Low FPS, VRAM & RAM in GB, and 4K evidence verification.": "— 包括 PresentMon（.csv）或 CapFrameX（.json）采集、1% Low 帧率、以 GB 计的显存与内存，以及 4K 证据校验。",
+    "FAQ & Common Fixes": "常见问题与修复",
+    "FAQ sections": "常见问题分类",
+    "Close FAQ": "关闭常见问题",
+    "Open FAQ and Common Fixes": "打开常见问题与修复",
+    "Performance & Settings": "性能与设置",
+    "Common Fixes & Mods": "常见故障与模组",
+    "MiniXS v2.1+ Quick Guide": "MiniXS v2.1+ 快速上手指南",
+    "Troubleshooting & Community": "故障排查与社区",
+    "Check GPU Playability %": "看看你的显卡能不能玩",
+    "Open playability.minixs.dev": "打开 playability.minixs.dev",
+    "Install / Repair D3D12 Agility SDK": "安装 / 修复 D3D12 Agility SDK",
+    "Paste invite key (mxs_t_... or mvi_t_...)": "粘贴邀请码（mxs_t_... 或 mvi_t_...）"
   },
   "patterns": [
     [
@@ -1104,5 +1116,57 @@
       "^(\\d+) disabled$",
       "$1 禁用"
     ]
+  ],
+  "blocks": [
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "First-launch shaders & cache location:",
+      "html": "<strong>首次启动的着色器与缓存位置：</strong> MiniXS v2.0+ 会在需要时自动编译并缓存 GPU 管线，位置在 <span class=\"mono\">%LOCALAPPDATA%\\larp\\cache</span>（其中 <span class=\"mono\">warm-manifest-v1.bin</span> 位于 <span class=\"mono\">pipelines\\blobs-*</span> 下）。新构建第一次启动的 2–3 分钟里有点卡顿是正常的，之后每次启动只要几秒。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "8 GB vs 12+ GB VRAM & Stream Budget:",
+      "html": "<strong>8 GB 和 12+ GB 显存 & Stream Budget：</strong> 在 MiniXS v2.1+ 上请始终把 <strong>Stream Budget</strong> 留在 <strong>Auto</strong>。MiniXS 会用内置的 DXGI 智能显存调度来平滑调整纹理流送，显存明明还空着却硬写 <span class=\"mono\">2000 MB</span> 反而会让贴图变糊。6–8 GB 显卡在 <strong>Series S</strong> / 1080p、关闭光追时最稳；12+ GB 显卡可以上 <strong>Series X</strong> 1440p/原生 + 硬件光追。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "RT On vs RT Off & Frame Generation:",
+      "html": "<strong>光追开与关 & 帧生成：</strong> 硬件光追（<span class=\"mono\">LARP_HW_RT=1</span>）大约多占 1–1.5 GB 显存。NVIDIA DLSS / DLSS 帧生成需要在「安装检查」页装上 <strong>NVIDIA DLSS & Frame Gen SDK</strong>（DLSS FG 要 RTX 40/50；RTX 20/30 会自动回退到 <span class=\"mono\">--fg-type auto</span> / FSR 3）。AMD <strong>RX 9000（RDNA 4）</strong> 和 RDNA 2/3 显卡可以用 <strong>FSR 3.1</strong> 超分与帧生成（别把 720p 和 FSR 一起开）。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "Stray ",
+      "html": "<strong>MiniXS.exe 旁边多出来的 <span class=\"mono\">d3d12.dll</span>：</strong> 如果一启动就失败、或者报 Agility SDK 错误，就删掉手动放在 <span class=\"mono\">MiniXS.exe</span> 旁边的 <span class=\"mono\">d3d12.dll</span> / <span class=\"mono\">D3D12Core.dll</span>，然后到「安装检查」页点 <strong>安装 / 修复 D3D12 Agility SDK</strong>。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "“cannot write logs” error:",
+      "html": "<strong>报“无法写入日志”：</strong> 确认 Windows 的「受控文件夹访问」或杀毒软件没有拦住 <span class=\"mono\">%LOCALAPPDATA%\\larp\\logs</span> 或 <span class=\"mono\">%LOCALAPPDATA%\\victory\\logs</span>，另外别把启动器放在受保护的 <span class=\"mono\">Program Files</span> 目录里。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "NVIDIA 0x887A0005 / driver cache issues:",
+      "html": "<strong>NVIDIA 0x887A0005 / 驱动缓存问题：</strong> 升级到 NVIDIA <strong>621.47+</strong>（或最新的 Game Ready 驱动），在「安装检查」页执行 <strong>着色器堆修复（管理员）</strong>；如果换完驱动还是崩，清空 <span class=\"mono\">%LOCALAPPDATA%\\NVIDIA\\DXCache</span>。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "Mods (",
+      "html": "<strong>模组（<span class=\"mono\">.dll</span> / <span class=\"mono\">.asi</span>）与测试中心：</strong> MiniXS v2.1+ 会从最外层的 <strong>模组</strong> 页加载原生 <span class=\"mono\">.dll</span> 和 <span class=\"mono\">.asi</span> 模组（跑 PortWatch 实验时会自动通过 <span class=\"mono\">LARP_NO_MODS=1</span> 跳过）。通过审核的测试者会在 <strong>反馈与测试</strong> 里自动领取 <span class=\"mono\">mxs_t_...</span> 密钥。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "Fixed 'Step 1 of 2: Translating shaders' running on every MiniXS v2.0+ launch:",
+      "html": "修复了「第 1/2 步：编译着色器」在每次启动 MiniXS v2.0+ 时都跑一遍的问题：缓存检测现在会扫 %LOCALAPPDATA%\\larp\\cache\\pipelines\\blobs-*\\warm-manifest-v1.bin（同时兼容旧的 %LOCALAPPDATA%\\victory\\cache），预热完成后「安装检查」会变绿，v2.0+ 也不再在开始游戏前自动跑一遍旧的 v1 离线着色器预热。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "Full MiniXS compatibility across keys, logs, and screenshots:",
+      "html": "完整兼容 MiniXS 的密钥、日志和截图：新的 mxs_t_... 与旧的 mvi_t_... 测试者密钥都能识别并自动打码，运行日志会同时从 %LOCALAPPDATA%\\larp\\logs 和 %LOCALAPPDATA%\\victory\\logs 里找，截图也能认出 minixs-*.png、minivi-*.png 和 larp-*.png。"
+    },
+    {
+      "sel": ".whats-new-list li",
+      "startsWith": "Built-in FAQ & Common Fixes modal:",
+      "html": "内置「常见问题与修复」弹窗：点侧边栏底部新增的 FAQ 按钮，就能快速查到首次启动着色器缓存、8 GB 与 12+ GB 显存 + Auto Stream Budget、光追与帧生成（DLSS / AMD RDNA 4 FSR 3.1）、多出来的 d3d12.dll / DXCache 清理、模组，以及 playability.minixs.dev 的相关说明。"
+    }
   ]
 }

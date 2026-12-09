@@ -1,7 +1,7 @@
 {
   "name": "minivi-launcher",
   "private": true,
-  "version": "0.2.9",
+  "version": "0.2.10",
   "license": "GPL-3.0-or-later",
   "description": "Beginner-friendly Windows desktop launcher for MiniXS",
   "type": "module",
@@ -12,7 +12,8 @@
     "tauri": "tauri",
     "zh:scan": "node scripts/zh-scan.mjs",
     "zh:add": "node scripts/zh-scan.mjs --add",
-    "zh:build": "node scripts/zh-scan.mjs && tauri build"
+    "zh:build": "node scripts/zh-scan.mjs && tauri build",
+    "zh:verify": "node scripts/zh-verify-blocks.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

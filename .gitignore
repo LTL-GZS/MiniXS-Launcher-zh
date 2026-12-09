@@ -7,3 +7,5 @@ preview-build/
 .DS_Store
 Thumbs.db
 .agents/
+.tmp/
+未翻译清单.txt
