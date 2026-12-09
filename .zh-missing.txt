@@ -1,0 +1,138 @@
+扫描时间：2026/12/9 02:32:25
+源码文件：17 个
+候选英文串：967 条，已汉化 835 条，未汉化 132 条
+词典词条：981 条，模板：33 条
+
+===== 未汉化（把下面每行写成 zh-cn.json 的 "英文": "中文",）=====
+, label:
+: settings.frame_gen.replace(
+) setActiveTab(
+).split(/[-+]/)[0] ??
+}. Share an anonymized performance log (no usernames or file paths) so we can fix it faster.
+})`, dot:
+%LOCALAPPDATA%\\larp\\mods
+<exe>\\mods
+analytics-compare-label mono
+analytics-delta-row mono
+analytics-hover-bar mono
+analytics-kpi-sub mono
+analytics-kpi-val mono
+analytics-meta-note mono
+btn btn-ghost
+btn btn-primary
+btn btn-primary v2-hero-cta-primary
+btn pm-rec-btn
+btn pm-rec-btn active
+btn v2-hero-cta-secondary
+chart-axis-text amber
+cold-warmup-ver mono
+consent-preview-json mono
+Custom settings & mods are temporarily bypassed for clean Lab reports (
+dot busy
+dot ok
+draws >= 500
+fill=
+First-launch shaders & cache location:
+flat-row build-row
+flat-row-sub mono
+flat-row-title mono
+FSR 3.1
+gpu-compat-tag mono
+Hardware RT (
+icon-btn lab-copy-btn
+icon-btn v2-hero-dismiss
+image/png,image/jpeg,image/webp
+input mono
+input mono qa-unlock-input
+input qa-control
+input qa-control mono
+lab-badge accent
+lab-badge err mono
+lab-badge mono
+lab-badge ok
+lab-badge warn
+lab-ready-sub mono
+lab-run-meta mono
+LARP_CONTROLS=mnk
+LARP_HW_RT=1
+LARP_NO_MODS=1
+LARP_PROMPTS=keys
+legend-box compile
+legend-box menu
+legend-item muted
+legend-swatch dashed
+MINIVI_*
+modal-backdrop updater-modal-backdrop
+modal-dialog consent-modal
+modal-dialog perf-share-modal
+modal-dialog prelaunch-warn-dialog
+modal-dialog whats-new-modal
+Mods (
+mono lab-run-ver
+mono shot-name
+none (fails)
+notice-strip err
+notice-strip warn
+Number.parseInt(p, 10)); if (parts.length
+NVIDIA 0x887A0005 / driver cache issues:
+perf-share-char-count mono
+perf-share-meta mono
+play-cta stop
+prelaunch-warn-action-btn danger-ghost
+prelaunch-warn-action-btn recommended
+prelaunch-warn-action-btn subtle
+preload-banner-stats mono
+Program Files
+qa-card-details muted
+qa-card-id mono
+qa-card-meta mono
+qa-cat-pill mono
+qa-check-row subtle
+qa-composer-meta mono
+qa-field-hint mono
+qa-gpu-pill mono
+qa-lightbox-nav next
+qa-lightbox-nav prev
+qa-shot-preview-meta mono
+qa-status-pill fixed
+qa-status-pill open
+qa-status-pill triaged
+qa-status-pill triaged mono
+qa-status-pill wontfix
+qa-token-mask mono
+rail-online rail-online-btn mono
+rail-ver mono
+release-meta-line mono
+RT On vs RT Off & Frame Generation:
+RX 9000 (RDNA 4)
+select mono
+select qa-control
+select qa-control mono
+Settings → GPU Adapter
+shot-badge mono
+shot-thumb shot-thumb-empty mono
+statusbar mono
+Stream Budget
+stroke=
+strokeWidth=
+Temporarily disables physical controllers until coexistence ships. Enable for Keyboard + Mouse (
+tester-alert error
+tester-alert success
+tester-char-count mono
+text-input qa-rename-input mono
+update-banner-notes mono
+updater-detail mono
+updater-drag-label mono
+updater-progress-bar indeterminate
+updater-progress-meta mono
+updater-ver-pill mono
+url(#fpsAreaGrad)
+v2-hero-badge mono
+VICTORY_*
+VICTORY_MNK=1
+view-page qa-hub
+view-sub mono
+view-title mono
+whats-new-ver mono
+xMidYMid slice
+Your GPU/RAM/OS specs (
