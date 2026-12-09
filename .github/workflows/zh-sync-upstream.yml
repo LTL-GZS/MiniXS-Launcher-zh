@@ -1,0 +1,174 @@
+name: 定时跟进上游并自动出中文版
+
+# 每天检查一次上游版本号：变了就自动同步源码、跑自检、提交、构建、发 Release。
+# 说明：用 GITHUB_TOKEN 推的提交不会触发「构建中文版 Windows 安装包」，
+#       所以构建和发版都放在本工作流里自己做完。
+on:
+  schedule:
+    # UTC 20:00 = 北京时间 04:00，夜里跑，不影响白天用
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 上游版本没变也强制重新同步并构建
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zh-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 比对上游版本
+        id: check
+        shell: pwsh
+        run: |
+          $local = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $url = "https://raw.githubusercontent.com/Androtim/MiniXS-Launcher/main/src-tauri/tauri.conf.json?nocache=$(Get-Random)"
+          try {
+            $up = (Invoke-RestMethod -Uri $url -TimeoutSec 30).version
+          } catch {
+            Write-Host "读取上游版本失败：$($_.Exception.Message)"
+            exit 1
+          }
+          Write-Host "本地 v$local / 上游 v$up"
+          "local=$local"   >> $env:GITHUB_OUTPUT
+          "upstream=$up"   >> $env:GITHUB_OUTPUT
+          $force = "${{ inputs.force }}"
+          if ($local -eq $up -and $force -ne "true") {
+            Write-Host "上游没有新版本，跳过。"
+            "updated=false" >> $env:GITHUB_OUTPUT
+          } else {
+            "updated=true"  >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 汇总到运行页
+        if: steps.check.outputs.updated == 'false'
+        shell: pwsh
+        run: |
+          "### 无需更新`n当前已是上游 v${{ steps.check.outputs.local }}" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 安装 Node
+        if: steps.check.outputs.updated == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装 Rust
+        if: steps.check.outputs.updated == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        if: steps.check.outputs.updated == 'true'
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: 同步上游源码（保留汉化）
+        if: steps.check.outputs.updated == 'true'
+        shell: powershell
+        run: .\scripts\zh-sync.ps1
+
+      - name: 安装前端依赖
+        if: steps.check.outputs.updated == 'true'
+        run: npm ci
+
+      - name: 汉化覆盖率自检
+        if: steps.check.outputs.updated == 'true'
+        id: scan
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $out = & node scripts/zh-scan.mjs 2>&1 | Out-String
+          Write-Host $out
+          $line = ($out -split "`n" | Where-Object { $_ -match "未汉化" } | Select-Object -First 1)
+          if ($line) { "missing=$($line.Trim())" >> $env:GITHUB_OUTPUT }
+          # 清单同时留在工作区，下面会贴进 Release 说明
+          if (Test-Path 未翻译清单.txt) { Copy-Item 未翻译清单.txt .zh-missing.txt -Force }
+
+      - name: 校验整段翻译规则
+        if: steps.check.outputs.updated == 'true'
+        shell: pwsh
+        continue-on-error: true
+        run: node scripts/zh-verify-blocks.mjs
+
+      - name: 提交同步结果
+        if: steps.check.outputs.updated == 'true'
+        shell: pwsh
+        run: |
+          git config user.name  "LTL-GZS"
+          git config user.email "LTL-GZS@users.noreply.github.com"
+          git add -A
+          if (git diff --cached --quiet) {
+            Write-Host "没有文件变化，跳过提交。"
+          } else {
+            git commit -m "自动同步上游 v${{ steps.check.outputs.upstream }}"
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
+          }
+
+      - name: 构建 Tauri 应用与 NSIS 安装包
+        if: steps.check.outputs.updated == 'true'
+        run: npm run tauri build
+
+      - name: 收集待译清单
+        if: steps.check.outputs.updated == 'true'
+        id: notes
+        shell: pwsh
+        run: |
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          "version=$v" >> $env:GITHUB_OUTPUT
+          $body = @"
+          跟随上游 v$v 自动构建。
+
+          - 安装版：MiniXS-Launcher-$v-setup.exe
+          - 绿色版：MiniXS-Launcher-$v-portable.exe
+
+          本版汉化词条已随上游同步，自检结果见下面的「汉化自检」段落。
+          "@
+          $body | Out-File -FilePath .zh-release-body.md -Encoding utf8
+          $missing = "${{ steps.scan.outputs.missing }}"
+          if ($missing) {
+            "`n**汉化自检**：$missing（新增英文仍显示英文，把下列清单发给助手即可补齐）" |
+              Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
+            if (Test-Path .zh-missing.txt) {
+              "`n<details><summary>未翻译清单</summary>`n`n``````" |
+                Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
+              Get-Content .zh-missing.txt -TotalCount 200 |
+                Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
+              "``````n</details>" | Out-File -FilePath .zh-release-body.md -Append -Encoding utf8
+            }
+          }
+
+      - name: 发布 Release
+        if: steps.check.outputs.updated == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.notes.outputs.version }}-zh
+          name: MiniXS Launcher 简体中文版 v${{ steps.notes.outputs.version }}
+          body_path: .zh-release-body.md
+          files: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/minivi-launcher.exe
+          fail_on_unmatched_files: true
+
+      - name: 汇总到运行页
+        if: steps.check.outputs.updated == 'true'
+        shell: pwsh
+        run: |
+          @"
+          ### 已同步到上游 v${{ steps.check.outputs.upstream }}
+          - 汉化自检：${{ steps.scan.outputs.missing }}
+          - Release：v${{ steps.notes.outputs.version }}-zh
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
