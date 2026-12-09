@@ -54,6 +54,13 @@ if (-not $pkg.scripts.PSObject.Properties.Name.Contains("zh:scan")) {
   Write-Host "      package.json 已补 zh:scan / zh:add / zh:build"
 }
 
+# 4) 中文 README（robocopy 会用上游英文 README 覆盖它，这里补回来）
+$zhReadme = Join-Path $PSScriptRoot "README.zh-CN.md"
+if (Test-Path -LiteralPath $zhReadme) {
+  Copy-Item -LiteralPath $zhReadme -Destination (Join-Path $root "README.md") -Force
+  Write-Host "      README.md 已换成中文版"
+}
+
 $ver = (Get-Content -LiteralPath (Join-Path $root "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json).version
 Write-Host ""
 Write-Host "同步完成，当前上游版本：v$ver" -ForegroundColor Green

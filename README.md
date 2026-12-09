@@ -1,50 +1,69 @@
-# MiniXS Launcher
+# MiniXS Launcher 简体中文版
 
-A lightweight, beginner-friendly Windows desktop launcher for [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) built with **Tauri v2**, **Rust**, and **React/TypeScript**.
+[MiniXS Launcher](https://github.com/Androtim/MiniXS-Launcher) 的简体中文汉化版 —— **不改上游一行界面代码**，用运行时语言层把界面翻译成中文，所以作者更新后依然能一键重汉化。
 
-Everyday players and testers can install verified `v*` GitHub Releases (`MiniXS.exe` on v2.0.0+ with full backward compatibility for legacy `MiniVI.exe` builds), launch with smart hardware-detected defaults, run one-click SDK & shader warmup helpers, benchmark on **PortWatch Lab**, and export clean privacy-sanitized bug reports in one click.
+> 上游项目：`Androtim/MiniXS-Launcher` · GPL-3.0-or-later · Tauri v2 + React 19 + TypeScript
 
-## Features
+## 直接下载
 
-- **Play & Built-In `MiniXS.exe` Updater**
-  - **GitHub Releases (`Androtim/MiniXS`, tags `v*`):** Downloads `MiniXS.exe` (v2.0.0+) or `MiniVI.exe` (legacy v1 builds) and strictly verifies its SHA-256 digest against the accompanying `.sha256` checksum asset before activating.
-  - **Source Builder & Local Exe Support:** Optionally clone/pull and compile locally from source, or pick any existing local executable without modifying your files.
-  - **Seamless Self-Updater & Live Advisories:** One-click SHA-256-verified Windows installer (`%LOCALAPPDATA%\MiniXS Launcher\`) and portable updates, automatic migration from legacy `MiniVI Launcher` installs, plus zero-update remote build advisories (`advisories.json`).
-  - **Persistent Hardware Status Bar:** Real-time DXGI GPU adapter, dedicated VRAM tier (`<= 8 GB`, `10–12 GB`, `16 GB+`), system RAM, logical cores, Windows build, and DirectX 12 Feature Level 12_2 / Mesh Shaders compatibility check.
-- **Guided Setup & Preflight Check**
-  - Strictly read-only game folder/executable picker (auto-detecting from `MicrosoftGame.config` and validating that required subfolders such as `data\` remain intact) without ever copying or modifying title files.
-  - Preserves existing shared saves, shader caches, settings, and SDK directories (`%LOCALAPPDATA%\victory` and `%LOCALAPPDATA%\larp`).
-  - Auto-provisions DirectX 12 Agility SDK `1.620+` for MiniXS v2.0.0+ builds, flags outdated Agility SDKs (`< 1.620`), provides a 1-click Administrator **NVIDIA Shader Heap Fix (2048 MB)** (`nv-profile --mb 2048`), and wraps `get-dlss`, `get-fsr`, `get-d3d12`, `get-mfg`, and shader warmup helpers.
-- **Smart Auto-Settings & Profiles**
-  - Automatically recommends tuned defaults for NVIDIA, AMD RDNA 2/3/4, and Intel Arc GPUs across VRAM tiers (including DXR 1.1 Hardware Ray Tracing on v2.0.0+ for 8 GB+ RT GPUs).
-  - Manage built-in (`Auto-Detected Default`, `PortWatch Lab Report`, `PortWatch Lab Report (RT On)`) and custom profiles with clean per-launch flags: Console Profile (Series X / Series S), Resolution, DLSS/FSR, Frame Generation, 3-way Ray Tracing (`Off` / `Software RT` / `Hardware RT`), HDR10 (`LARP_HDR=1`), FPS cap, GPU Adapter selection, custom cache/save paths, and collapsible Advanced Controls (`LARP_PRELOAD_THREADS`, DRED, log verbosity, and `VICTORY_*` / `LARP_*` / `MINIVI_*` overrides).
-- **PortWatch Lab Runs & PresentMon Integration**
-  - One-click **Enable Silent PresentMon Capture (one-time)** adds your Windows account to `Performance Log Users` so Lab Runs capture clean frame-time CSVs without running the launcher as Administrator (with `F9` in-world toggle and CapFrameX `.json` support).
-  - Built-in `< 300 frames` / `< 60s` capture guard prevents accidentally submitting empty or incomplete CSVs, paired with a 1:1 PortWatch Lab report sheet, 1-click field copy, and DPI-aware `F12` 4K screenshot evidence capture.
-- **Run Analytics, Logs & Privacy-First Diagnostics**
-  - Interactive FPS, frame-time, VRAM, and RAM charts with side-by-side Run Compare across `minixs-play-*.log`, `minivi-play-*.log`, and `victory-play-*.log`.
-  - Full-viewport line-numbered console with plain-English crash/error diagnostics, automatic privacy & title-neutrality sanitization (`<USER>`, `<PC>`, `<TITLE_DIR>`), `.zip` report bundling, pre-filled GitHub issue links, optional QA & Feedback hub (`https://api.minixs.dev`), and strictly opt-in zero-PII presence/telemetry.
+到 [Releases](../../releases) 下载最新中文版：
 
-## Building From Source
+- `MiniXS Launcher_x.y.z_x64-setup.exe` —— 安装版
+- `minivi-launcher.exe` —— 绿色版，双击即用
 
-```powershell
-npm install
-cd src-tauri
-cargo test
-cd ..
-npm run build
-npx tauri build
-```
+## 汉化是怎么做的
 
-## Safe Testing
+官方只发编译好的 exe，前端资源都打在二进制里，所以只能「源码汉化 + 自己构建」。汉化全部集中在一个独立语言层：
 
-Select `scripts\mock-victory.bat` via **Local Exe** to test launching, live log streaming, shader warmup, simulated crashes (`MOCK_VICTORY_FAIL=1`), and `.zip` report bundling safely.
+| 文件 | 作用 |
+| --- | --- |
+| `src/i18n/zh-cn.ts` | 注入引擎。扫描文本节点、`title` / `placeholder` / `aria-label` / `alt` 等属性、`document.title`，用 `MutationObserver` 持续处理 React 后续渲染 |
+| `src/i18n/zh-cn.json` | 词典。`strings` 精确匹配 + `patterns` 模板（带版本号、文件名的句子） |
+| `index.html` | 只多了一行 `<script type="module" src="/src/i18n/zh-cn.ts">` |
+| `scripts/zh-scan.mjs` | 覆盖率自检，列出源码里还没翻译的英文 |
+| `scripts/zh-sync.ps1` | 拉上游最新源码并覆盖，自动保留汉化文件、自动补回注入点 |
+| `一键汉化更新.bat` | 同步 → 自检 → 构建，一条龙 |
+| `.github/workflows/zh-build.yml` | 云端构建，本机不用装 Rust |
 
-## Credits & Upstream Projects
+词库当前 **969 条精确词条 + 33 条模板**，覆盖侧边栏、开始游戏、安装检查、设置、模组、存档、更新提示、日志、跑分、反馈等页面，以及 Rust 后端 preflight 的检查项文案。
 
-MiniXS Launcher is an open-source companion desktop app for [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (GPL-3.0-or-later), which builds on the broader open-source compatibility community — including [`larpcity/larp`](https://github.com/larpcity/larp) (formerly `gamingwithhomie/larp`), `CNF` / `Darner`, [`CaullenOmdahl/Boxon`](https://github.com/CaullenOmdahl/Boxon), [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`RicerBoy/DropItLikeItsHot`](https://github.com/RicerBoy/DropItLikeItsHot), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`hawttawtyprincess/CNF-KittyGasm`](https://github.com/hawttawtyprincess/CNF-KittyGasm), [`JustNowaa/JustCity`](https://github.com/JustNowaa/JustCity), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), [`ReTerryDavis/ReVIctory`](https://github.com/ReTerryDavis/ReVIctory), [`lobomfz/VIctory-xmem`](https://github.com/lobomfz/VIctory-xmem), [`Zelbrad/VIda-LARP`](https://github.com/Zelbrad/VIda-LARP), and community contributors (see [`Androtim/MiniXS/NOTICE`](https://github.com/Androtim/MiniXS/blob/v2.1/NOTICE) for full commit-by-commit attributions).
+因为翻译是「贴」在界面上的，上游改组件结构、加新功能都不影响已有汉化；只有新增的英文会保持英文，自检脚本会把它们列进 `未翻译清单.txt`。
 
-Built with [Tauri v2](https://tauri.app/), [React](https://react.dev/), [Rust](https://www.rust-lang.org/), and optional [Intel PresentMon](https://github.com/GameTechDev/PresentMon) integration for [PortWatch Lab](https://portwatch-vi.xyz/) benchmarking.
-## Non-Commercial & Rights-Holder Notice
+## 自己构建
 
-MiniXS Launcher (`Androtim/MiniXS-Launcher`) is a strictly non-commercial, open-source companion launcher (no donations, ads, or paid access) containing zero proprietary game files, binaries, assets, or decryption keys. If any rights holder has concerns or requests removal of any material, please contact minivi.landmine288@passmail.com and we will comply promptly and without dispute.
+1. 装 [Node.js LTS](https://nodejs.org/)（勾选 Add to PATH）
+2. 装 [Rust](https://rustup.rs/)（默认 MSVC 工具链）+ Visual Studio 生成工具里的「使用 C++ 的桌面开发」
+3. `npm install`
+4. 双击 `一键构建中文版.bat`
+
+产物在 `src-tauri\target\release\bundle\nsis\`。
+
+不想装 Rust：编辑任意文件触发 Actions，或进 **Actions → 构建中文版 Windows 安装包 → Run workflow**，几分钟后到 Artifacts 下载。
+
+## 作者更新后怎么办
+
+双击 **`一键汉化更新.bat`** 即可，它会下载上游最新源码包覆盖、保留汉化文件、补回注入点、自检、重新构建。
+
+> 没用 `git pull`：上游仓库是 sha256 对象格式，GitHub 新建仓库是 sha1，历史本来也合不进来。源码包覆盖的方式反而永远不会冲突。
+> 同步会覆盖 `src`、`src-tauri` 下的文件，**你自己改过的源码要另存**；`src\i18n` 不受影响。
+
+## 补词条
+
+- `src/i18n/zh-cn.json` → `strings` 里加 `"英文原文": "中文",`，重新构建生效
+- 带数字/版本号的句子放 `patterns`，用 `$1`、`$2` 占位
+- 查漏：`npm run zh:scan`（或 `npm run zh:add` 把待译键批量写入词典）
+- 运行时：开发模式 F12 控制台执行 `__zhReport()`
+
+## 已知取舍
+
+- `DLSS / FSR / DLAA / FPS / RAM / MiniXS` 等专有名词与技术缩写保留英文
+- Rust 后端部分深层诊断长句（崩溃分析、日志解释）仍是英文，不影响日常操作
+- 被 `<code>` 切开的句子按片段翻译，个别语序略生硬
+
+## 还原成英文版
+
+删除 `index.html` 里那行 `<script type="module" src="/src/i18n/zh-cn.ts">` 并重新构建即可，其余文件不影响运行。
+
+## 许可
+
+跟随上游 GPL-3.0-or-later。汉化部分同样以 GPL-3.0-or-later 发布，欢迎提交 PR 补词条。
