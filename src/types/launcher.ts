@@ -43,7 +43,7 @@ export interface LaunchSettings {
   upscaler: "dlss" | "fsr" | "off" | string;
   dlss_mode: "dlaa" | "quality" | "balanced" | "performance" | "off" | string;
   frame_gen: "off" | "auto" | "2x" | "3x" | "4x" | string;
-  frame_gen_type: "auto" | "dlss" | "fsr" | string;
+  frame_gen_type: "auto" | "dlss" | "fsr" | "xess" | string;
   frame_gen_ready: boolean;
   ray_tracing: boolean;
   ray_tracing_mode?: "off" | "sw" | "hw" | string;
@@ -170,6 +170,7 @@ export interface LauncherConfig {
   hide_prerelease_warning?: boolean;
   nv_shader_heap_applied_exe?: string | null;
   nv_shader_heap_applied_mb?: number | null;
+  share_pipeline_hashes?: boolean | null;
 }
 
 export type CheckStatus = "ok" | "warning" | "missing" | "corrupt" | "optional";
@@ -189,6 +190,8 @@ export interface PreflightReport {
   build_valid: boolean;
   victory_home_exists: boolean;
   is_v2_build?: boolean;
+  xess_fg_installed?: boolean;
+  xess_fg_expected_dir?: string | null;
   items: PreflightItem[];
   mod_proxy_dlls: string[];
 }
@@ -230,11 +233,45 @@ export interface PreloadProgressPayload {
   started_at_ms?: number;
 }
 
+export interface DoctorReport {
+  schema_version: number;
+  generated_at: string;
+  log_file: string;
+  exit_code: number | null;
+  build_version: string | null;
+  primary_code: string;
+  severity: "error" | "warning" | "info" | string;
+  title: string;
+  summary: string;
+  likely_causes: string[];
+  fix_steps: string[];
+  quick_actions: string[];
+  evidence_lines: string[];
+  secondary_codes: string[];
+}
+
+export interface DoctorBadge {
+  code: string;
+  title: string;
+  severity: "error" | "warning" | "info" | string;
+}
+
+export interface StaleCacheCleanResult {
+  cache_dir: string;
+  freed_bytes: number;
+  freed_mb: number;
+  removed_paths: string[];
+  preserved_files: string[];
+}
+
 export interface LogFileSummary {
   name: string;
   path: string;
   size_bytes: number;
   modified_epoch_secs: number;
+  doctor_code?: string | null;
+  doctor_title?: string | null;
+  doctor_severity?: "error" | "warning" | "info" | string | null;
 }
 
 export interface ScreenshotInfo {
@@ -362,6 +399,23 @@ export interface SourceBuildProgress {
   message: string;
 }
 
+export interface PipelineSyncStatus {
+  catalog_used_count: number;
+  catalog_quad_count: number;
+  catalog_total_count: number;
+  last_sync_at: number | null;
+  last_upload_at: number | null;
+  etag: string | null;
+}
+
+export interface PipelineSyncResult {
+  outcome: "updated" | "not_modified" | "throttled" | "error" | string;
+  added_used: number;
+  added_quad: number;
+  status: PipelineSyncStatus;
+  message: string;
+}
+
 export interface BootstrapState {
   hardware: HardwareInfo;
   recommendation: HardwareRecommendation;
@@ -375,11 +429,20 @@ export interface BootstrapState {
   victory_logs: LogFileSummary[];
   victory_home_path: string;
   default_cache_dir: string;
+  legacy_cache_dir?: string | null;
   default_data_dir: string;
   save_folders: SaveFolderInfo[];
+  pipeline_sync_status?: PipelineSyncStatus;
   launcher_version: string;
   initial_tab: NavTab | null;
   relaunched_after_update: boolean;
+}
+
+export interface ClearCacheResult {
+  cleared_path: string;
+  removed_entries: number;
+  preflight: PreflightReport;
+  legacy_cache_dir?: string | null;
 }
 
 export interface ConfigAndPreflight {

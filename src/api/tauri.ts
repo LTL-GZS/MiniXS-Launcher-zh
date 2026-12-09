@@ -6,7 +6,10 @@ import type {
   AddModResult,
   BootstrapState,
   BuildToolchainStatus,
+  ClearCacheResult,
   ConfigAndPreflight,
+  DoctorBadge,
+  DoctorReport,
   FeedbackLogChoice,
   LabRunReadyEvent,
   LabRunRecord,
@@ -21,6 +24,8 @@ import type {
   MiniViReleaseInfo,
   ModsState,
   PerfLogPromptCandidate,
+  PipelineSyncResult,
+  PipelineSyncStatus,
   PlayLogTimeSeries,
   PreflightReport,
   PreloadProgressPayload,
@@ -40,6 +45,7 @@ import type {
   SharePerfLogResult,
   SourceBuildProgress,
   SourceCommitInfo,
+  StaleCacheCleanResult,
   TelemetryPreview,
   TesterApplicationInput,
   TesterApplicationResult,
@@ -63,6 +69,21 @@ export const api = {
   deleteSaveBackup: (backupId: string) =>
     invoke<SaveBackupInfo[]>("delete_save_backup", { backupId }),
   openSavesFolder: () => invoke<void>("open_saves_folder"),
+  openCacheFolder: (legacy = false) => invoke<string>("open_cache_folder", { legacy }),
+  clearCacheFolder: (legacy = false) =>
+    invoke<ClearCacheResult>("clear_cache_folder", { legacy }),
+  clearStaleShaderCache: () =>
+    invoke<StaleCacheCleanResult>("clear_stale_shader_cache"),
+  diagnoseLog: (logPath: string, force = false) =>
+    invoke<DoctorReport>("diagnose_log", { logPath, force }),
+  getLogDoctorBadge: (logPath: string) =>
+    invoke<DoctorBadge | null>("get_log_doctor_badge", { logPath }),
+  setSharePipelineHashes: (enabled: boolean) =>
+    invoke<LauncherConfig>("set_share_pipeline_hashes", { enabled }),
+  getPipelineSyncStatus: () =>
+    invoke<PipelineSyncStatus>("get_pipeline_sync_status"),
+  syncPipelineCatalogNow: () =>
+    invoke<PipelineSyncResult>("sync_pipeline_catalog_now"),
   listMods: () => invoke<ModsState>("list_mods"),
   openModsFolder: () => invoke<string>("open_mods_folder"),
   toggleMod: (path: string, enabled: boolean) =>
@@ -316,4 +337,7 @@ export const api = {
 
   onPerfLogShareError: (cb: (message: string) => void): Promise<UnlistenFn> =>
     listen<string>("perf-log-share-error", (e) => cb(e.payload)),
+
+  onDoctorReportReady: (cb: (report: DoctorReport) => void): Promise<UnlistenFn> =>
+    listen<DoctorReport>("doctor-report-ready", (e) => cb(e.payload)),
 };

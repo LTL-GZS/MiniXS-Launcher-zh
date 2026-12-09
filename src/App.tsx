@@ -17,6 +17,7 @@ import {
   findNewerStableMiniViRelease,
   pickRecommendedStableRelease,
 } from "./utils/updates";
+import { DoctorModal } from "./components/DoctorModal";
 import { FaqModal } from "./components/FaqModal";
 import { LabRunsView } from "./components/LabRunsView";
 import { LogsReportView } from "./components/LogsReportView";
@@ -35,6 +36,7 @@ import {
 } from "./components/PerfLogShareModal";
 import type {
   BootstrapState,
+  DoctorReport,
   LabRunReadyEvent,
   LabRunRecord,
   LauncherAdvisories,
@@ -77,6 +79,9 @@ export default function App() {
   const [latestLauncherRelease, setLatestLauncherRelease] = useState<LauncherUpdateInfo | null>(null);
   const [whatsNewTab, setWhatsNewTab] = useState<WhatsNewTab | null>(null);
   const [faqOpen, setFaqOpen] = useState(false);
+  const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+  const [doctorBusyPath, setDoctorBusyPath] = useState<string | null>(null);
+  const [syncingPipelines, setSyncingPipelines] = useState(false);
   const [advisories, setAdvisories] = useState<LauncherAdvisories | null>(null);
   const [launcherUpdateProgress, setLauncherUpdateProgress] =
     useState<LauncherUpdateProgress | null>(null);
@@ -580,6 +585,18 @@ export default function App() {
           if (errMsg) {
             showToast(`Could not auto-share performance log: ${errMsg}`, "error");
           }
+        })
+      );
+
+      unlisteners.push(
+        await api.onDoctorReportReady((report) => {
+          setDoctorReport(report);
+          api
+            .listLogs()
+            .then((victory_logs) =>
+              setState((prev) => (prev ? { ...prev, victory_logs } : prev))
+            )
+            .catch(() => {});
         })
       );
     })();
@@ -1860,7 +1877,36 @@ export default function App() {
               totalModsCount={(modsState?.mods ?? []).length}
               onOpenModsTab={() => setActiveTab("mods")}
               defaultCacheDir={state.default_cache_dir}
+              legacyCacheDir={state.legacy_cache_dir ?? null}
               defaultDataDir={state.default_data_dir}
+              xessFgInstalled={Boolean(state.preflight.xess_fg_installed)}
+              xessFgExpectedDir={state.preflight.xess_fg_expected_dir ?? null}
+              onOpenCacheFolder={(legacy = false) => {
+                api
+                  .openCacheFolder(legacy)
+                  .catch((e) => showToast(`Could not open cache folder: ${e}`));
+              }}
+              onClearCacheFolder={async (legacy = false) => {
+                try {
+                  const res = await api.clearCacheFolder(legacy);
+                  setState((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          preflight: res.preflight,
+                          legacy_cache_dir: res.legacy_cache_dir ?? null,
+                        }
+                      : prev
+                  );
+                  showToast(
+                    res.removed_entries > 0
+                      ? `Cleared ${res.removed_entries} cache ${res.removed_entries === 1 ? "entry" : "entries"} in ${res.cleared_path}.`
+                      : `No shader/pipeline cache files found in ${res.cleared_path}.`
+                  );
+                } catch (e) {
+                  showToast(`Could not clear cache: ${e}`);
+                }
+              }}
               autoUpdateLauncher={state.config.auto_update_launcher}
               onToggleAutoUpdateLauncher={async (enabled) => {
                 const config = await api.setAutoUpdateLauncher(enabled);
@@ -1898,6 +1944,41 @@ export default function App() {
               }}
               presenceOptIn={Boolean(state.config.presence_opt_in)}
               telemetryOptIn={Boolean(state.config.telemetry_opt_in)}
+              sharePipelineHashes={
+                state.config.share_pipeline_hashes ?? Boolean(state.config.telemetry_opt_in)
+              }
+              pipelineSyncStatus={state.pipeline_sync_status ?? null}
+              syncingPipelines={syncingPipelines}
+              onToggleSharePipelineHashes={async (enabled) => {
+                try {
+                  const config = await api.setSharePipelineHashes(enabled);
+                  setState((prev) => (prev ? { ...prev, config } : prev));
+                  showToast(
+                    enabled
+                      ? "Anonymous pipeline hash sharing enabled."
+                      : "Anonymous pipeline hash sharing disabled (catalogue downloads still work)."
+                  );
+                } catch (e) {
+                  showToast(`Could not update pipeline hash setting: ${e}`, "error");
+                }
+              }}
+              onSyncPipelineCatalogNow={async () => {
+                setSyncingPipelines(true);
+                try {
+                  const res = await api.syncPipelineCatalogNow();
+                  setState((prev) =>
+                    prev ? { ...prev, pipeline_sync_status: res.status } : prev
+                  );
+                  showToast(
+                    res.message,
+                    res.outcome === "error" ? "error" : "info"
+                  );
+                } catch (e) {
+                  showToast(`Pipeline sync failed: ${e}`, "error");
+                } finally {
+                  setSyncingPipelines(false);
+                }
+              }}
               telemetryInstallId={state.config.telemetry_install_id}
               telemetryEndpointUrl={state.config.telemetry_endpoint_url}
               telemetryPreview={telemetryPreview}
@@ -2420,6 +2501,24 @@ export default function App() {
                 const config = await api.setCustomRedactions(terms);
                 setState((prev) => (prev ? { ...prev, config } : prev));
                 refreshReportPreview();
+              }}
+              doctorBusyPath={doctorBusyPath}
+              onRunDoctor={async (logPath, force = false) => {
+                setDoctorBusyPath(logPath);
+                try {
+                  const report = await api.diagnoseLog(logPath, force);
+                  setDoctorReport(report);
+                  api
+                    .listLogs()
+                    .then((victory_logs) =>
+                      setState((prev) => (prev ? { ...prev, victory_logs } : prev))
+                    )
+                    .catch(() => {});
+                } catch (e) {
+                  showToast(`MiniXS Doctor could not analyze log: ${e}`, "error");
+                } finally {
+                  setDoctorBusyPath(null);
+                }
               }}
             />
           )}
@@ -3196,6 +3295,64 @@ export default function App() {
               setSharingPerfLog(false);
             }
           }}
+        />
+      )}
+
+      {doctorReport && (
+        <DoctorModal
+          report={doctorReport}
+          hardware={state.hardware}
+          launcherVersion={state.launcher_version}
+          onCleanStaleCache={async () => {
+            try {
+              const res = await api.clearStaleShaderCache();
+              showToast(
+                `Cleaned old shader/blob cache: freed ${res.freed_mb.toFixed(1)} MB (pipeline lists preserved).`
+              );
+              api
+                .refreshPreflight()
+                .then((preflight) =>
+                  setState((prev) => (prev ? { ...prev, preflight } : prev))
+                )
+                .catch(() => {});
+              return res;
+            } catch (e) {
+              showToast(`Could not clean cache: ${e}`, "error");
+              return null;
+            }
+          }}
+          onOpenCacheFolder={() => {
+            api
+              .openCacheFolder(false)
+              .catch((e) => showToast(`Could not open cache folder: ${e}`, "error"));
+          }}
+          onSwitchSafePreset={async () => {
+            try {
+              const hasSafe = state.config.profiles.some((p) => p.id === "safe-8gb-16gb");
+              const config = hasSafe
+                ? await api.selectProfile("safe-8gb-16gb")
+                : await api.autoTuneForPc();
+              setState((prev) => (prev ? { ...prev, config } : prev));
+              showToast("Switched to Safe Preset (Series S / Auto Stream Budget).");
+            } catch (e) {
+              showToast(`Could not switch preset: ${e}`, "error");
+            }
+          }}
+          onOpenSetup={() => setActiveTab("setup")}
+          onSendReport={() => {
+            const matchedLog = state.victory_logs.find(
+              (f) => f.name.toLowerCase() === doctorReport.log_file.toLowerCase()
+            );
+            setDoctorReport(null);
+            setPerfLogShareError(null);
+            setPerfLogShareTarget({
+              mode: "manual",
+              candidate: lastPerfCandidate ?? undefined,
+              logPath: matchedLog?.path ?? lastPerfCandidate?.log_path ?? null,
+              sourceLabel: matchedLog?.name ?? doctorReport.log_file,
+            });
+          }}
+          onClose={() => setDoctorReport(null)}
         />
       )}
 

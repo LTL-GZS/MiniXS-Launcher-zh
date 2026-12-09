@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, Puzzle, Save, Trash2 } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, FolderOpen, Puzzle, RefreshCw, Save, Trash2, X } from "lucide-react";
 
 import type {
   EnvOverride,
@@ -7,6 +7,7 @@ import type {
   HardwareRecommendation,
   LaunchProfile,
   LaunchSettings,
+  PipelineSyncStatus,
   PresentMonStatus,
   TelemetryPreview,
 } from "../types/launcher";
@@ -28,7 +29,12 @@ interface SettingsViewProps {
   totalModsCount?: number;
   onOpenModsTab?: () => void;
   defaultCacheDir: string;
+  legacyCacheDir?: string | null;
   defaultDataDir: string;
+  xessFgInstalled?: boolean;
+  xessFgExpectedDir?: string | null;
+  onOpenCacheFolder?: (legacy?: boolean) => void;
+  onClearCacheFolder?: (legacy?: boolean) => Promise<void>;
   autoUpdateLauncher: boolean;
   onToggleAutoUpdateLauncher: (enabled: boolean) => void;
   hidePrereleaseWarning: boolean;
@@ -40,6 +46,11 @@ interface SettingsViewProps {
   onUpdateReleaseFeedUrl: (url: string | null) => void;
   presenceOptIn: boolean;
   telemetryOptIn: boolean;
+  sharePipelineHashes?: boolean;
+  pipelineSyncStatus?: PipelineSyncStatus | null;
+  syncingPipelines?: boolean;
+  onToggleSharePipelineHashes?: (enabled: boolean) => void;
+  onSyncPipelineCatalogNow?: () => void;
   telemetryInstallId: string;
   telemetryEndpointUrl: string | null;
   telemetryPreview: TelemetryPreview | null;
@@ -115,6 +126,31 @@ function isMiniViV2VersionTag(version: string | null): boolean {
   return false;
 }
 
+function versionSupportsXessFg(version: string | null): boolean {
+  const raw = (version ?? "").trim().toLowerCase();
+  if (!raw || raw === "local" || raw.startsWith("source") || raw === "dev") return true;
+  const match = raw.match(/^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/);
+  if (!match) return false;
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  const pre = match[4] ?? "";
+  if (major >= 2000) return false; // Legacy date-based v1/early builds
+  if (major > 2) return true;
+  if (major < 2) return false;
+  if (minor > 1) return true;
+  if (minor < 1) return false;
+  if (patch > 1) return true;
+  if (patch < 1) return false;
+  // Exactly 2.1.1: stable release or rc.4+
+  if (!pre) return true;
+  const rcMatch = pre.match(/^rc\.(\d+)/);
+  if (rcMatch) {
+    return Number.parseInt(rcMatch[1], 10) >= 4;
+  }
+  return false;
+}
+
 function isV1OnlyOverrideKey(key: string): boolean {
   const upper = key.trim().toUpperCase();
   const suffix = upper.startsWith("VICTORY_")
@@ -164,7 +200,12 @@ export function SettingsView({
   totalModsCount = 0,
   onOpenModsTab,
   defaultCacheDir,
+  legacyCacheDir,
   defaultDataDir,
+  xessFgInstalled = false,
+  xessFgExpectedDir = null,
+  onOpenCacheFolder,
+  onClearCacheFolder,
   autoUpdateLauncher,
   onToggleAutoUpdateLauncher,
   hidePrereleaseWarning,
@@ -176,6 +217,11 @@ export function SettingsView({
   onUpdateReleaseFeedUrl,
   presenceOptIn,
   telemetryOptIn,
+  sharePipelineHashes = false,
+  pipelineSyncStatus = null,
+  syncingPipelines = false,
+  onToggleSharePipelineHashes,
+  onSyncPipelineCatalogNow,
   telemetryInstallId,
   telemetryEndpointUrl,
   telemetryPreview,
@@ -211,6 +257,11 @@ export function SettingsView({
   const [endpointDraft, setEndpointDraft] = useState(reportEndpointUrl ?? "");
   const [feedDraft, setFeedDraft] = useState(releaseFeedUrl ?? "");
   const [telemetryEndpointDraft, setTelemetryEndpointDraft] = useState(telemetryEndpointUrl ?? "");
+  const [pendingClearCache, setPendingClearCache] = useState<{
+    legacy: boolean;
+    path: string;
+  } | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
 
   const patch = (partial: Partial<LaunchSettings>) => {
     onUpdateSettings({ ...settings, ...partial });
@@ -273,6 +324,16 @@ export function SettingsView({
       : "off";
 
   const isV2Build = Boolean(activeBuildIsV2) || isMiniViV2VersionTag(activeBuildVersion);
+
+  const effectiveDefaultCacheDir = (() => {
+    if (isV2Build && /[\\/]victory[\\/]cache$/i.test(defaultCacheDir)) {
+      return defaultCacheDir.replace(/([\\/])victory([\\/]cache)$/i, "$1larp$2");
+    }
+    if (!isV2Build && /[\\/]larp[\\/]cache$/i.test(defaultCacheDir)) {
+      return defaultCacheDir.replace(/([\\/])larp([\\/]cache)$/i, "$1victory$2");
+    }
+    return defaultCacheDir;
+  })();
 
   const versionSupportsHwRt = (() => {
     if (isV2Build) return true;
@@ -965,12 +1026,49 @@ export function SettingsView({
             </div>
           </div>
 
-          <div className="flat-row">
+          <div className="flat-row" style={{ alignItems: "flex-start" }}>
             <div className="flat-row-main">
               <span className="flat-row-title">Frame Generation</span>
-              <span className="flat-row-sub">Uses ~1.5-2 GB extra VRAM. Auto picks DLSS FG (RTX 40/50) or FSR 3.</span>
+              <span className="flat-row-sub">
+                Uses ~1.5-2 GB extra VRAM. Auto picks DLSS FG (RTX 40/50) or FSR 3; XeSS (XeFG) supports 2x–4x cross-vendor on MiniXS v2.1.1-rc.4+.
+              </span>
+              {settings.frame_gen_type === "xess" && !versionSupportsXessFg(activeBuildVersion) && (
+                <span
+                  className="flat-row-sub"
+                  style={{ marginTop: 4, color: "var(--warn)" }}
+                >
+                  Intel XeSS Frame Generation requires MiniXS{" "}
+                  <span className="mono">v2.1.1-rc.4</span> or newer (active build:{" "}
+                  <span className="mono">{activeBuildVersion ?? "unknown"}</span>). Switch Backend
+                  to Auto / DLSS / FSR 3, or update to the latest beta build.
+                </span>
+              )}
+              {settings.frame_gen_type === "xess" &&
+                versionSupportsXessFg(activeBuildVersion) &&
+                (xessFgInstalled ? (
+                  <span
+                    className="flat-row-sub"
+                    style={{ marginTop: 4, color: "var(--ok)" }}
+                  >
+                    Intel XeSS SDK 3.0 ready (<span className="mono">libxess_fg.dll</span> +{" "}
+                    <span className="mono">libxell.dll</span> verified).
+                  </span>
+                ) : (
+                  <span
+                    className="flat-row-sub"
+                    style={{ marginTop: 4, color: "var(--warn)" }}
+                  >
+                    XeSS SDK 3.0 DLLs not detected — drop{" "}
+                    <span className="mono">libxess_fg.dll</span> and{" "}
+                    <span className="mono">libxell.dll</span> into{" "}
+                    <span className="mono">
+                      {xessFgExpectedDir ?? "<MiniXS.exe folder>\\xess"}
+                    </span>{" "}
+                    (or set <span className="mono">LARP_XESS_PATH</span> in Custom Env Vars).
+                  </span>
+                ))}
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
               <select
                 className="select"
                 value={settings.frame_gen}
@@ -990,6 +1088,16 @@ export function SettingsView({
                 <option value="auto">Backend: Auto</option>
                 <option value="dlss">Backend: DLSS</option>
                 <option value="fsr">Backend: FSR 3</option>
+                <option
+                  value="xess"
+                  disabled={
+                    !versionSupportsXessFg(activeBuildVersion) &&
+                    settings.frame_gen_type !== "xess"
+                  }
+                >
+                  Backend: XeSS (XeFG)
+                  {!versionSupportsXessFg(activeBuildVersion) ? " (v2.1.1-rc.4+)" : ""}
+                </option>
               </select>
             </div>
           </div>
@@ -1219,16 +1327,83 @@ export function SettingsView({
           <div className="flat-row" style={{ alignItems: "flex-start" }}>
             <div className="flat-row-main">
               <span className="flat-row-title">
-                Cache Folder (VICTORY_CACHE_DIR / LARP_CACHE_DIR)
+                Cache Folder ({isV2Build ? "LARP_CACHE_DIR" : "VICTORY_CACHE_DIR / LARP_CACHE_DIR"})
               </span>
               <span className="flat-row-sub">
                 Translated shaders and pipeline caches. Move to another drive if C: is low on space.
               </span>
               <span className="flat-row-sub mono" style={{ marginTop: 2 }}>
-                {settings.cache_dir ?? `${defaultCacheDir} (default)`}
+                {settings.cache_dir ?? `${effectiveDefaultCacheDir} (default)`}
               </span>
+              {isV2Build && legacyCacheDir && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span className="flat-row-sub" style={{ margin: 0 }}>
+                    Legacy v1 cache also present at{" "}
+                    <span className="mono">{legacyCacheDir}</span>
+                  </span>
+                  {onOpenCacheFolder && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      onClick={() => onOpenCacheFolder(true)}
+                    >
+                      Open Legacy
+                    </button>
+                  )}
+                  {onClearCacheFolder && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      disabled={clearingCache}
+                      onClick={() =>
+                        setPendingClearCache({ legacy: true, path: legacyCacheDir })
+                      }
+                    >
+                      Clear Legacy
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0, flexWrap: "wrap" }}>
+              {onOpenCacheFolder && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onOpenCacheFolder(false)}
+                  title={`Open ${settings.cache_dir ?? effectiveDefaultCacheDir}`}
+                >
+                  <FolderOpen size={13} />
+                  <span>Open</span>
+                </button>
+              )}
+              {onClearCacheFolder && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={clearingCache}
+                  onClick={() =>
+                    setPendingClearCache({
+                      legacy: false,
+                      path: settings.cache_dir ?? effectiveDefaultCacheDir,
+                    })
+                  }
+                  title="Clear shader and pipeline cache files"
+                >
+                  <Trash2 size={13} />
+                  <span>Clear Cache</span>
+                </button>
+              )}
               <button type="button" className="btn" onClick={onPickCacheDir}>
                 Browse...
               </button>
@@ -1237,7 +1412,7 @@ export function SettingsView({
                   type="button"
                   className="btn"
                   onClick={() => patch({ cache_dir: null })}
-                  title={`Reset to ${defaultCacheDir}`}
+                  title={`Reset to ${effectiveDefaultCacheDir}`}
                 >
                   Reset
                 </button>
@@ -1641,6 +1816,52 @@ export function SettingsView({
                     telemetryEndpointUrl
                   )
                 }
+              />
+              <span className="switch-track"><span className="switch-thumb" /></span>
+            </label>
+          </div>
+
+          <div className="flat-row" style={{ alignItems: "flex-start" }}>
+            <div className="flat-row-main">
+              <span className="flat-row-title">
+                Share anonymous pipeline hashes to reduce shader stutter (hashes only — never game files or shaders)
+              </span>
+              <span className="flat-row-sub">
+                Downloads the community pipeline hash catalogue before Play so shaders pre-warm faster, and optionally shares unseen 32-character hashes after clean exits (max once per 24h; zero game files, bytecode, or PII).
+              </span>
+              <div
+                style={{
+                  marginTop: 6,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span className="flat-row-sub mono" style={{ margin: 0 }}>
+                  {pipelineSyncStatus && pipelineSyncStatus.catalog_total_count > 0
+                    ? `Pipeline catalogue: ${pipelineSyncStatus.catalog_total_count.toLocaleString()} hashes synced`
+                    : "Pipeline catalogue: not synced yet (auto-syncs before Play)"}
+                </span>
+                {onSyncPipelineCatalogNow && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 24, padding: "0 9px", fontSize: 11.5 }}
+                    disabled={syncingPipelines}
+                    onClick={onSyncPipelineCatalogNow}
+                  >
+                    <RefreshCw size={11} />
+                    <span>{syncingPipelines ? "Syncing..." : "Sync Now"}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={sharePipelineHashes}
+                onChange={(e) => onToggleSharePipelineHashes?.(e.target.checked)}
               />
               <span className="switch-track"><span className="switch-thumb" /></span>
             </label>
@@ -2058,6 +2279,90 @@ export function SettingsView({
           </div>
         )}
       </section>
+
+      {/* Safe Cache Clear Confirmation Modal */}
+      {pendingClearCache && onClearCacheFolder && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm clear shader cache"
+          onClick={() => {
+            if (!clearingCache) setPendingClearCache(null);
+          }}
+        >
+          <div
+            className="modal-card"
+            style={{ maxWidth: 440 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+              <h2 style={{ margin: 0, fontSize: 16 }}>
+                {pendingClearCache.legacy ? "Clear Legacy v1 Cache?" : "Clear Shader & Pipeline Cache?"}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={clearingCache}
+                onClick={() => setPendingClearCache(null)}
+                aria-label="Close"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <p style={{ margin: "0 0 10px", fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Only known shader and pipeline cache subfolders/files inside this folder will be
+              removed. Your saves, mods, and game files are never touched.
+            </p>
+            <div
+              className="mono"
+              style={{
+                fontSize: 11,
+                color: "var(--text-muted)",
+                background: "var(--surface-2, rgba(255,255,255,0.04))",
+                padding: "8px 10px",
+                borderRadius: 6,
+                wordBreak: "break-all",
+                marginBottom: 16,
+              }}
+            >
+              {pendingClearCache.path}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={clearingCache}
+                onClick={() => setPendingClearCache(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{
+                  background: "var(--err, #ef4444)",
+                  color: "#fff",
+                  borderColor: "var(--err, #ef4444)",
+                }}
+                disabled={clearingCache}
+                onClick={async () => {
+                  const target = pendingClearCache;
+                  setClearingCache(true);
+                  try {
+                    await onClearCacheFolder(target.legacy);
+                  } finally {
+                    setClearingCache(false);
+                    setPendingClearCache(null);
+                  }
+                }}
+              >
+                {clearingCache ? "Clearing..." : "Clear Cache"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
