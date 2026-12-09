@@ -1,0 +1,53 @@
+name: 构建中文版 Windows 安装包
+
+# 不用本机装 Rust：推到 GitHub 后在这里点 Run workflow，云端出中文版安装包。
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/i18n/**"
+      - "scripts/zh-scan.mjs"
+      - ".github/workflows/zh-build.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      - name: 汉化覆盖率自检
+        run: node scripts/zh-scan.mjs
+        continue-on-error: true
+
+      - name: 构建 Tauri 应用与 NSIS 安装包
+        run: npm run tauri build
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniXS-Launcher-中文版-v${{ steps.ver.outputs.version }}
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/minivi-launcher.exe
+          if-no-files-found: error

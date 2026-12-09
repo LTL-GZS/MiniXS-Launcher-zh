@@ -1,0 +1,60 @@
+# 同步上游最新代码，同时保留汉化
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\zh-sync.ps1
+param(
+  [string]$Repo = "Androtim/MiniXS-Launcher",
+  [string]$Branch = "main"
+)
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $root
+
+$zip = Join-Path $env:TEMP "minixs-upstream.zip"
+$dir = Join-Path $env:TEMP "minixs-upstream"
+
+Write-Host "[1/3] 下载上游 $Repo ($Branch) ..."
+Invoke-WebRequest -Uri "https://github.com/$Repo/archive/refs/heads/$Branch.zip" -OutFile $zip -UseBasicParsing
+
+if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+$src = (Get-ChildItem -LiteralPath $dir -Directory | Select-Object -First 1).FullName
+
+Write-Host "[2/3] 覆盖源码（src\i18n、scripts、一键脚本、说明文档会自动保留）..."
+robocopy $src $root /E /XD node_modules dist target /NFL /NDL /NJH /NJS /NP | Out-Null
+
+Write-Host "[3/3] 重新打上汉化注入点..."
+
+# 1) index.html 引入语言层
+$idx = Join-Path $root "index.html"
+$html = Get-Content -LiteralPath $idx -Raw
+if ($html -notmatch "i18n/zh-cn\.ts") {
+  $html = $html -replace '<html lang="en"', '<html lang="zh-CN"'
+  $html = $html -replace '(\s*)(<script type="module" src="/src/main\.tsx"></script>)', "`$1<script type=`"module`" src=`"/src/i18n/zh-cn.ts`"></script>`$1`$2"
+  Set-Content -LiteralPath $idx -Value $html -NoNewline -Encoding utf8
+  Write-Host "      index.html 已注入"
+}
+
+# 2) tsconfig 允许 import JSON
+$ts = Join-Path $root "tsconfig.json"
+$cfg = Get-Content -LiteralPath $ts -Raw
+if ($cfg -notmatch "resolveJsonModule") {
+  $cfg = $cfg -replace '("skipLibCheck":\s*true,)', "`$1`n    `"resolveJsonModule`": true,"
+  Set-Content -LiteralPath $ts -Value $cfg -NoNewline -Encoding utf8
+  Write-Host "      tsconfig.json 已开启 resolveJsonModule"
+}
+
+# 3) package.json 补 shortcut
+$pj = Join-Path $root "package.json"
+$pkg = Get-Content -LiteralPath $pj -Raw | ConvertFrom-Json
+if (-not $pkg.scripts.PSObject.Properties.Name.Contains("zh:scan")) {
+  $pkg.scripts | Add-Member -NotePropertyName "zh:scan" -NotePropertyValue "node scripts/zh-scan.mjs"
+  $pkg.scripts | Add-Member -NotePropertyName "zh:add"  -NotePropertyValue "node scripts/zh-scan.mjs --add"
+  $pkg.scripts | Add-Member -NotePropertyName "zh:build" -NotePropertyValue "node scripts/zh-scan.mjs && tauri build"
+  $pkg | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $pj -Encoding utf8
+  Write-Host "      package.json 已补 zh:scan / zh:add / zh:build"
+}
+
+$ver = (Get-Content -LiteralPath (Join-Path $root "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json).version
+Write-Host ""
+Write-Host "同步完成，当前上游版本：v$ver" -ForegroundColor Green
+Write-Host "接下来运行：npm install（若依赖有变）→ node scripts\zh-scan.mjs → npm run tauri build"

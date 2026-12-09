@@ -1,0 +1,21 @@
+{
+  "recommended_minivi_tag": "v2.0.2",
+  "global_banner": {
+    "badge": "NEW · PLAYABILITY.MINIXS.DEV",
+    "color": "blue",
+    "severity": "info",
+    "placement": "inline",
+    "size": "normal",
+    "title": "MiniXS Playability Website is LIVE!",
+    "message": "Browse real per-GPU and per-release Playability %, RT On vs RT Off splits, and server-scrubbed run logs from official MiniXS-Launcher sessions — no login needed. Your telemetry runs automatically keep it updated!",
+    "cta_label": "Open playability.minixs.dev",
+    "cta_url": "https://playability.minixs.dev",
+    "secondary_tab": "lab",
+    "secondary_label": "PortWatch / Lab Runs"
+  },
+  "recalled_builds": {
+    "v2.0.0": "RT-Off overexposure and black texture bugs on v2.0.0 — please update to MiniXS v2.0.2 (0% shader cache rebuild!)."
+  },
+  "recalled_shas": {},
+  "launcher_warnings": {}
+}

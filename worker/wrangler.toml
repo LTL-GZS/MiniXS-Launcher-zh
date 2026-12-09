@@ -1,0 +1,17 @@
+name = "minivi-launcher-telemetry"
+main = "src/index.js"
+compatibility_date = "2026-04-01"
+
+[triggers]
+crons = ["0 4 * * *"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "minivi-telemetry"
+database_id = "941e534c-13c3-4a14-a80d-77e8c55d97d6"
