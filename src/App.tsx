@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -24,6 +24,7 @@ import { LogsReportView } from "./components/LogsReportView";
 import { ModsView } from "./components/ModsView";
 import { PlayView } from "./components/PlayView";
 import { SavesView } from "./components/SavesView";
+import { LinuxRunnerSection } from "./components/LinuxRunnerSection";
 import { SettingsView } from "./components/SettingsView";
 import { SetupView } from "./components/SetupView";
 import { Sidebar } from "./components/Sidebar";
@@ -61,6 +62,17 @@ import type {
 
 export default function App() {
   const [state, setState] = useState<BootstrapState | null>(null);
+  // Hardware with `gpu` swapped for the adapter pinned in Settings, so every capability
+  // check (RT, mesh shaders, DLSS) follows the GPU the game will actually run on.
+  const hw = useMemo(() => {
+    const hardware = state?.hardware;
+    if (!hardware) return null;
+    const pinned = state?.config.launch_settings.gpu_adapter;
+    const selected = pinned
+      ? hardware.all_gpus.find((g) => g.name === pinned)
+      : undefined;
+    return selected ? { ...hardware, gpu: selected } : hardware;
+  }, [state?.hardware, state?.config.launch_settings.gpu_adapter]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>("play");
 
@@ -80,6 +92,8 @@ export default function App() {
   const [whatsNewTab, setWhatsNewTab] = useState<WhatsNewTab | null>(null);
   const [faqOpen, setFaqOpen] = useState(false);
   const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+  const [lastCrashDoctor, setLastCrashDoctor] = useState<DoctorReport | null>(null);
+  const [sdkRestartNotice, setSdkRestartNotice] = useState<string | null>(null);
   const [doctorBusyPath, setDoctorBusyPath] = useState<string | null>(null);
   const [syncingPipelines, setSyncingPipelines] = useState(false);
   const [advisories, setAdvisories] = useState<LauncherAdvisories | null>(null);
@@ -431,6 +445,26 @@ export default function App() {
               )
               .catch(() => {});
 
+            // Post-SDK install restart confirmation (KittyCat Rev 2 §1.4)
+            const labelLower = status.task_label.toLowerCase();
+            if (
+              status.phase === "exited_ok" &&
+              (labelLower.includes("get-mfg") ||
+                labelLower.includes("get-dlss") ||
+                labelLower.includes("get-fsr") ||
+                labelLower.includes("get-xess") ||
+                labelLower.includes("get-d3d12") ||
+                labelLower.includes("agility") ||
+                labelLower.includes("mfg") ||
+                labelLower.includes("dlss") ||
+                labelLower.includes("fsr") ||
+                labelLower.includes("xess"))
+            ) {
+              const msg = "Installed. Restart the game (or launcher) for it to take effect.";
+              setSdkRestartNotice(`${status.task_label}: ${msg}`);
+              showToast(msg);
+            }
+
             // Opt-in automatic sanitized report submission after gameplay runs exit
             const isHelper =
               status.task_label.includes("get-") ||
@@ -591,12 +625,48 @@ export default function App() {
       unlisteners.push(
         await api.onDoctorReportReady((report) => {
           setDoctorReport(report);
+          setLastCrashDoctor(report);
           api
             .listLogs()
             .then((victory_logs) =>
               setState((prev) => (prev ? { ...prev, victory_logs } : prev))
             )
             .catch(() => {});
+        })
+      );
+
+      unlisteners.push(
+        await api.onF10SettingsSynced((payload) => {
+          setState((prev) => {
+            if (!prev) return prev;
+            const profiles = prev.config.profiles.map((p) =>
+              p.id === payload.active_profile_id &&
+              p.id !== "default" &&
+              p.id !== "safe-8gb-16gb" &&
+              p.id !== "portwatch-lab" &&
+              p.id !== "portwatch-lab-rt"
+                ? { ...p, settings: payload.settings }
+                : p
+            );
+            return {
+              ...prev,
+              config: {
+                ...prev.config,
+                launch_settings: payload.settings,
+                profiles,
+              },
+            };
+          });
+          api
+            .refreshPreflight()
+            .then((preflight) =>
+              setState((prev) => (prev ? { ...prev, preflight } : prev))
+            )
+            .catch(() => {});
+          if (payload.changed_keys.length > 0) {
+            const count = payload.changed_keys.length;
+            showToast(`Synced ${count} setting${count === 1 ? "" : "s"} changed in-game`);
+          }
         })
       );
     })();
@@ -632,6 +702,8 @@ export default function App() {
     // Re-check launcher updates when refocusing (online count is updated automatically by Rust:
     // piggybacked on the 240s POST /ping heartbeat for opted-in users, or 300s visible fallback).
     const onWindowFocus = () => {
+      // Check for any mid-session or alt-tabbed in-game F10 setting edits.
+      api.syncF10Settings().catch(() => {});
       if (Date.now() - lastUpdateCheckRef.current >= 2 * 60 * 1000) {
         silentCheckForUpdate(false, false);
       }
@@ -794,6 +866,10 @@ export default function App() {
     );
   }
 
+  useEffect(() => {
+    if (state?.platform) document.documentElement.dataset.platform = state.platform;
+  }, [state?.platform]);
+
   if (!state) {
     return (
       <div
@@ -831,10 +907,17 @@ export default function App() {
       );
       if (res.preflight.title_dir_valid) {
         setGameFolderError(null);
-        showToast("Game folder verified.");
+        const resolved = res.config.title_dir ?? dir;
+        if (resolved.toLowerCase() !== dir.toLowerCase()) {
+          showToast("Found game_scarlett_master.exe in subfolder — game folder verified.");
+        } else {
+          showToast("Game folder verified.");
+        }
       } else {
+        const titleItem = res.preflight.items.find((i) => i.id === "title_dir");
         const msg =
-          "No Xbox/GDK game executable was detected in that folder — make sure it contains MicrosoftGame.config, or try Pick Game .exe... instead.";
+          titleItem?.detail ||
+          "Could not find game_scarlett_master.exe in that folder (or up to 2 subfolders deep) — make sure it contains game_scarlett_master.exe and MicrosoftGame.config, or click Pick Game .exe...";
         setGameFolderError(msg);
         showToast(msg, "error");
       }
@@ -857,7 +940,10 @@ export default function App() {
         setGameFolderError(null);
         showToast("Game executable verified.");
       } else {
-        const msg = "Selected executable could not be verified as a game executable.";
+        const titleItem = res.preflight.items.find((i) => i.id === "title_dir");
+        const msg =
+          titleItem?.detail ||
+          "Selected executable could not be verified — please select a clean, unmodified game_scarlett_master.exe inside its intact game folder (with data\\).";
         setGameFolderError(msg);
         showToast(msg, "error");
       }
@@ -994,6 +1080,7 @@ export default function App() {
     try {
       setLastPerfCandidate(null);
       setLiveSessionUploaded(false);
+      setLastCrashDoctor(null);
       await api.launchPlay();
       setState((prev) => {
         if (!prev) return prev;
@@ -1083,7 +1170,7 @@ export default function App() {
 
         // Guardrail 2: 6 GB VRAM GPU with RT On or >1080p enabled
         const is6GbCard =
-          state.hardware.gpu.vram_mb > 0 && state.hardware.gpu.vram_mb <= 6656;
+          (hw ?? state.hardware).gpu.vram_mb > 0 && (hw ?? state.hardware).gpu.vram_mb <= 6656;
         const isAbove1080p =
           (s.console_profile !== "series-s" &&
             ["1440", "4k", "1080to1440", "native"].includes(s.resolution)) ||
@@ -1110,7 +1197,7 @@ export default function App() {
           : `Series X ${s.resolution === "native" ? "Native" : s.resolution}`;
       const rtLabel = s.ray_tracing_mode === "hw" ? "HW RT On" : "RT Off";
       showToast(
-        `Auto-Tuned for ${state.hardware.gpu.name}: ${resLabel}, ${rtLabel}, Auto Stream Budget.`
+        `Auto-Tuned for ${(hw ?? state.hardware).gpu.name}: ${resLabel}, ${rtLabel}, Auto Stream Budget.`
       );
     } catch (e) {
       showToast(`Auto-Tune failed: ${e}`, "error");
@@ -1649,8 +1736,8 @@ export default function App() {
                     </div>
                     <p className="tester-claim-sub">
                       Your tester invite key was automatically saved and v2.0 pre-releases are now
-                      unlocked. DM <strong className="mono">MiniVI_Bot</strong> with{" "}
-                      <span className="mono">!verify &lt;key&gt;</span> to get your Discord/Fluxer
+                      unlocked. DM <strong className="mono">MiniXS_Bot</strong> with{" "}
+                      <span className="mono">!verify &lt;key&gt;</span> to get your Fluxer
                       tester role.
                     </p>
                   </div>
@@ -1664,7 +1751,7 @@ export default function App() {
                         .writeText(`!verify ${claimedApproval.key}`)
                         .then(() => {
                           setCopiedClaimKind("verify");
-                          showToast("Copied !verify command — paste it in a DM to MiniVI_Bot.");
+                          showToast("Copied !verify command — paste it in a DM to MiniXS_Bot.");
                         })
                         .catch(() => {
                           showToast("Could not copy to clipboard.", "error");
@@ -1710,7 +1797,8 @@ export default function App() {
 
           {activeTab === "play" && (
             <PlayView
-              hardware={state.hardware}
+              isWindows={state.platform === "windows"}
+              hardware={hw ?? state.hardware}
               config={state.config}
               preflight={state.preflight}
               toolchain={state.toolchain}
@@ -1748,7 +1836,7 @@ export default function App() {
               onRefreshToolchain={handleRefreshToolchain}
               onOpenExternalUrl={(url) => api.openExternalUrl(url).catch(() => {})}
               onNavigate={setActiveTab}
-              presentMonStatus={presentMonStatus}
+              presentMonStatus={state.platform === "windows" ? presentMonStatus : null}
               presentMonRecording={presentMonRecording}
               togglingPresentMon={togglingPresentMon}
               onStartPresentMon={async () => {
@@ -1829,17 +1917,60 @@ export default function App() {
                   setModsBusy(false);
                 }
               }}
+              onDismissBanner={async (bannerId) => {
+                setState((prev) => {
+                  if (!prev) return prev;
+                  const existing = prev.config.dismissed_banner_ids ?? [];
+                  if (existing.includes(bannerId)) return prev;
+                  return {
+                    ...prev,
+                    config: {
+                      ...prev.config,
+                      dismissed_banner_ids: [...existing, bannerId],
+                    },
+                  };
+                });
+                try {
+                  const config = await api.dismissBanner(bannerId);
+                  setState((prev) => (prev ? { ...prev, config } : prev));
+                } catch {
+                  // Optimistic state already applied; ignore transient disk error.
+                }
+              }}
+              sessionLogs={state.session_logs}
+              lastCrashDoctor={lastCrashDoctor}
+              onOpenDoctorReport={(report) => setDoctorReport(report)}
+              onDismissLastCrashDoctor={() => setLastCrashDoctor(null)}
+              onCopyDoctorReport={async (report) => {
+                const lines = [
+                  `**MiniXS Doctor: ${report.primary_code} — ${report.title}**`,
+                  `- **Summary:** ${report.summary}`,
+                  `- **Build:** ${report.build_version ?? "Unknown"}`,
+                  `- **GPU:** ${state.hardware.gpu.name} (${state.hardware.gpu.vram_gb_label})`,
+                  `- **RAM:** ${state.hardware.system_ram_gb_label}`,
+                ];
+                if (report.evidence_lines.length > 0) {
+                  lines.push("```", ...report.evidence_lines.slice(0, 5), "```");
+                }
+                await navigator.clipboard.writeText(lines.join("\n"));
+                showToast("Copied!");
+              }}
+              onExportReportZip={handleExportZip}
             />
           )}
 
           {activeTab === "setup" && (
             <SetupView
-              hardware={state.hardware}
+              isWindows={state.platform === "windows"}
+              victoryHomePath={state.victory_home_path}
+              hardware={hw ?? state.hardware}
               config={state.config}
               preflight={state.preflight}
               processStatus={state.process_status}
               preloadProgress={state.preload_progress}
               sessionLogs={state.session_logs}
+              sdkRestartNotice={sdkRestartNotice}
+              onDismissSdkRestartNotice={() => setSdkRestartNotice(null)}
               onPickTitleDir={handlePickTitleDir}
               onPickTitleExe={handlePickTitleExe}
               gameFolderError={gameFolderError}
@@ -1857,7 +1988,27 @@ export default function App() {
 
           {activeTab === "settings" && (
             <SettingsView
-              hardware={state.hardware}
+              isWindows={state.platform === "windows"}
+              linuxRunnerSection={
+                state.platform === "windows" ? null : (
+                  <LinuxRunnerSection
+                    runner={state.config.linux_runner}
+                    onPickPrefix={() => api.pickFolder("Select Wine prefix")}
+                    onSave={async (runner) => {
+                      try {
+                        const res = await api.setLinuxRunner(runner);
+                        setState((prev) =>
+                          prev ? { ...prev, config: res.config, preflight: res.preflight } : prev
+                        );
+                        showToast("Linux runner saved. Restart the launcher to reload saves and logs.");
+                      } catch (e) {
+                        showToast(`Could not save Linux runner: ${e}`, "error");
+                      }
+                    }}
+                  />
+                )
+              }
+              hardware={hw ?? state.hardware}
               recommendation={state.recommendation}
               activeBuildVersion={activeBuild?.version ?? null}
               activeBuildExeName={
@@ -1881,6 +2032,9 @@ export default function App() {
               defaultDataDir={state.default_data_dir}
               xessFgInstalled={Boolean(state.preflight.xess_fg_installed)}
               xessFgExpectedDir={state.preflight.xess_fg_expected_dir ?? null}
+              pcHostUpscalerInstalled={Boolean(state.preflight.pc_host_upscaler_installed)}
+              dlssSdkInstalled={Boolean(state.preflight.dlss_sdk_installed)}
+              mfgUnlockerInstalled={Boolean(state.preflight.mfg_unlocker_installed)}
               onOpenCacheFolder={(legacy = false) => {
                 api
                   .openCacheFolder(legacy)
@@ -2054,7 +2208,7 @@ export default function App() {
                 navigator.clipboard.writeText(cmd).catch(() => {});
                 showToast("CLI command copied.");
               }}
-              presentMonStatus={presentMonStatus}
+              presentMonStatus={state.platform === "windows" ? presentMonStatus : null}
               installingPresentMon={installingPresentMon}
               onInstallPresentMon={async () => {
                 setInstallingPresentMon(true);
@@ -2088,7 +2242,40 @@ export default function App() {
                 await handleRunHelper("full-preload");
                 setActiveTab("setup");
               }}
+              onRunPrewarmExit={async () => {
+                await handleRunHelper("prewarm-exit");
+                setActiveTab("setup");
+              }}
               onApplySafeNvProfile={() => handleRunHelper("nv-profile-1024")}
+              onInstallFsrSdk={async () => {
+                await handleRunHelper("get-fsr");
+                setActiveTab("setup");
+              }}
+              onInstallMfg={async () => {
+                await handleRunHelper("get-mfg");
+                setActiveTab("setup");
+              }}
+              onInstallDlssSdk={async () => {
+                await handleRunHelper("get-dlss");
+                setActiveTab("setup");
+              }}
+              onOpenSetupTab={() => setActiveTab("setup")}
+              installingFsrSdk={
+                !state.preflight.build_valid ||
+                state.process_status.phase === "running" ||
+                state.process_status.phase === "preloading" ||
+                state.process_status.phase === "helper_running"
+              }
+              dismissedBannersCount={state.config.dismissed_banner_ids?.length ?? 0}
+              onResetDismissedBanners={async () => {
+                try {
+                  const config = await api.resetDismissedBanners();
+                  setState((prev) => (prev ? { ...prev, config } : prev));
+                  showToast("Restored dismissed Play tab banners.");
+                } catch (e) {
+                  showToast(`Could not restore banners: ${e}`, "error");
+                }
+              }}
             />
           )}
 
@@ -2211,6 +2398,7 @@ export default function App() {
               settings={state.config.launch_settings}
               defaultDataDir={state.default_data_dir}
               saveFolders={state.save_folders}
+              migratableSaveSources={state.migratable_save_sources ?? []}
               saveBackups={saveBackups}
               saveBackupBusy={saveBackupBusy}
               isBusyRunning={
@@ -2245,12 +2433,21 @@ export default function App() {
                 showToast("Saves folder updated.");
               }}
               onRefreshSaveFolders={async () => {
-                const [save_folders, list] = await Promise.all([
+                const [save_folders, migratable_save_sources, list] = await Promise.all([
                   api.listSaveFolders().catch(() => null),
+                  api.listMigratableSaveSources().catch(() => null),
                   api.listSaveBackups().catch(() => null),
                 ]);
-                if (save_folders) {
-                  setState((prev) => (prev ? { ...prev, save_folders } : prev));
+                if (save_folders || migratable_save_sources) {
+                  setState((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          ...(save_folders ? { save_folders } : {}),
+                          ...(migratable_save_sources ? { migratable_save_sources } : {}),
+                        }
+                      : prev
+                  );
                 }
                 if (list) setSaveBackups(list);
                 showToast("Save folders and backups refreshed.");
@@ -2286,24 +2483,35 @@ export default function App() {
                   setSaveBackupBusy(false);
                 }
               }}
-              onImportSaveFolder={async () => {
-                const picked = await api.pickFolder(
-                  "Select Local Save Folder to Import (00000000-0000-0000-0000-00007952987a)"
-                );
+              onImportSaveFolder={async (explicitSourcePath) => {
+                const picked =
+                  explicitSourcePath ??
+                  (await api.pickFolder(
+                    "Select Local Save Folder to Import (data, 7952987A, 7952987A\\saves, or XUID)"
+                  ));
                 if (!picked) return;
                 setSaveBackupBusy(true);
                 try {
                   const copied = await api.importSaveFolder(picked);
-                  const [list, save_folders] = await Promise.all([
+                  const [list, save_folders, migratable_save_sources] = await Promise.all([
                     api.listSaveBackups().catch(() => null),
                     api.listSaveFolders().catch(() => null),
+                    api.listMigratableSaveSources().catch(() => null),
                   ]);
                   if (list) setSaveBackups(list);
-                  if (save_folders) {
-                    setState((prev) => (prev ? { ...prev, save_folders } : prev));
+                  if (save_folders || migratable_save_sources) {
+                    setState((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(save_folders ? { save_folders } : {}),
+                            ...(migratable_save_sources ? { migratable_save_sources } : {}),
+                          }
+                        : prev
+                    );
                   }
                   showToast(
-                    `Imported ${copied} save file(s) (previous saves backed up automatically).`
+                    `Imported ${copied} save file(s) into 7952987A\\saves (previous saves backed up automatically).`
                   );
                 } catch (e) {
                   showToast(`Save import failed: ${e}`, "error");
@@ -2331,9 +2539,10 @@ export default function App() {
 
           {activeTab === "lab" && (
             <LabRunsView
+              isWindows={state.platform === "windows"}
               runs={labRuns}
               focusRunId={focusedLabRunId}
-              presentMonStatus={presentMonStatus}
+              presentMonStatus={state.platform === "windows" ? presentMonStatus : null}
               onGrantPresentMonEtw={async () => {
                 try {
                   const msg = await api.grantPresentmonEtwPermission();
@@ -2414,6 +2623,8 @@ export default function App() {
                 });
               }}
               onViewRunCharts={handleOpenRunCharts}
+              onOpenDoctorReport={(report) => setDoctorReport(report)}
+              onExportReportZip={handleExportZip}
               onDeleteRun={async (runId) => {
                 try {
                   const next = await api.deleteLabRun(runId);
@@ -2531,7 +2742,7 @@ export default function App() {
               appliedApplicationId={state.config.tester_application_id ?? null}
               autoOpenApplication={autoOpenTesterApp}
               onConsumeAutoOpenApplication={() => setAutoOpenTesterApp(false)}
-              hardware={state.hardware}
+              hardware={hw ?? state.hardware}
               activeBuildVersion={activeBuild?.version ?? null}
               activeProfileId={state.config.active_profile_id}
               settings={state.config.launch_settings}
@@ -2567,7 +2778,7 @@ export default function App() {
                 }
                 try {
                   await navigator.clipboard.writeText(`!verify ${savedKey}`);
-                  showToast("Copied !verify command — DM MiniVI_Bot on Fluxer to unlock #testers.");
+                  showToast("Copied !verify command — DM MiniXS_Bot on Fluxer to unlock #testers.");
                   return true;
                 } catch {
                   showToast("Could not copy !verify command to clipboard.", "error");
@@ -2636,10 +2847,10 @@ export default function App() {
       {/* Native Bottom Hardware & Status Bar */}
       <footer className="statusbar mono">
         <div className="statusbar-group">
-          <span>{state.hardware.gpu.name}</span>
-          <span>{state.hardware.gpu.vram_gb_label}</span>
-          <span>{state.hardware.system_ram_gb_label} RAM</span>
-          <span>{state.hardware.os_name.replace(/\s*\(Build\s+\d+\)/i, "")}</span>
+          <span>{(hw ?? state.hardware).gpu.name}</span>
+          <span>{(hw ?? state.hardware).gpu.vram_gb_label}</span>
+          <span>{(hw ?? state.hardware).system_ram_gb_label} RAM</span>
+          <span>{(hw ?? state.hardware).os_name.replace(/\s*\(Build\s+\d+\)/i, "")}</span>
         </div>
         <div className="statusbar-group">
           {isSourceBuild && (
@@ -2677,7 +2888,7 @@ export default function App() {
               Choose Your Input Method
             </h2>
             <p className="modal-desc">
-              MiniVI uses either <strong>Controller</strong> or <strong>Keyboard + Mouse</strong>{" "}
+              MiniXS uses either <strong>Controller</strong> or <strong>Keyboard + Mouse</strong>{" "}
               mode — when Keyboard + Mouse is enabled, controllers will not respond until you switch
               back. Pick how you plan to play:
             </p>
@@ -2792,7 +3003,7 @@ export default function App() {
                       Active-User Presence (Online Count Only)
                     </span>
                     <span className="consent-option-sub">
-                      Counts this install as active without sending hardware specs, MiniVI version,
+                      Counts this install as active without sending hardware specs, MiniXS version,
                       or settings — sends only a random resettable install ID and launcher version.
                     </span>
                   </span>
@@ -2811,7 +3022,7 @@ export default function App() {
                       Anonymous Build, Hardware &amp; Session Performance Telemetry
                     </span>
                     <span className="consent-option-sub">
-                      Shares zero-PII MiniVI build tag, GPU/VRAM, CPU, RAM, OS/driver, preset, and
+                      Shares zero-PII MiniXS build tag, GPU/VRAM, CPU, RAM, OS/driver, preset, and
                       post-session summary metrics (duration, avg/min/max FPS, frametime, peak
                       VRAM/RAM, exit/DRED/crash counts, and on crashes only a sanitized crash bucket
                       + module/code signature). Never includes IPs, logs, file paths, usernames, or
@@ -3026,7 +3237,7 @@ export default function App() {
                 <AlertTriangle size={22} strokeWidth={2.1} className="prelaunch-warn-icon" />
                 <div>
                   <h2 id="vram-6gb-guard-title" className="modal-title">
-                    6 GB VRAM GPU detected ({state.hardware.gpu.vram_gb_label})
+                    6 GB VRAM GPU detected ({(hw ?? state.hardware).gpu.vram_gb_label})
                   </h2>
                   <p className="modal-desc" style={{ marginTop: 4 }}>
                     Windows and open browsers reserve roughly <strong>~1 GB of VRAM</strong>,
@@ -3169,10 +3380,10 @@ export default function App() {
               <button
                 type="button"
                 className="prelaunch-warn-action-btn"
-                disabled={seriesXrtModalBusy || !state.hardware.gpu.supports_dxr11}
+                disabled={seriesXrtModalBusy || !(hw ?? state.hardware).gpu.supports_dxr11}
                 onClick={handleSeriesXModalEnableHwRt}
                 title={
-                  state.hardware.gpu.supports_dxr11
+                  (hw ?? state.hardware).gpu.supports_dxr11
                     ? "Enable Hardware RT (DXR 1.1) on Series X and launch"
                     : "Requires a DXR 1.1 GPU (NVIDIA RTX, AMD RDNA 2+, or Intel Arc)"
                 }
@@ -3184,7 +3395,7 @@ export default function App() {
                   )}
                 </span>
                 <span className="prelaunch-warn-action-sub">
-                  {state.hardware.gpu.supports_dxr11
+                  {(hw ?? state.hardware).gpu.supports_dxr11
                     ? "Full Series X RTGI indirect lighting (~270 MB VRAM, no overexposure)."
                     : "Unavailable — detected GPU does not report DXR 1.1 Hardware RT support."}
                 </span>
@@ -3301,7 +3512,7 @@ export default function App() {
       {doctorReport && (
         <DoctorModal
           report={doctorReport}
-          hardware={state.hardware}
+          hardware={hw ?? state.hardware}
           launcherVersion={state.launcher_version}
           onCleanStaleCache={async () => {
             try {

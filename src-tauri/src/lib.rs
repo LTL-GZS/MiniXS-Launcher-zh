@@ -1,6 +1,9 @@
 pub mod config;
+pub mod controls;
 pub mod doctor;
+pub mod linux_deps;
 pub mod hardware;
+pub mod hardware_linux;
 pub mod lab_runs;
 pub mod logs;
 pub mod mods;
@@ -13,6 +16,7 @@ pub mod sanitizer;
 pub mod screenshots;
 pub mod telemetry;
 pub mod updater;
+pub mod wine;
 mod window_state;
 
 use std::path::{Path, PathBuf};
@@ -24,12 +28,15 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 
 use crate::config::{
-    apply_launch_settings_to_config, apply_portwatch_lab_isolation, build_play_args_for_build,
+    apply_launch_settings_to_config, apply_portwatch_lab_isolation,
+    build_play_args_for_build_version,
     build_play_env, build_portwatch_lab_isolated_settings, clear_cache_contents_safely,
     config_file_path, create_save_backup as create_save_backup_files, default_cache_dir,
     default_cache_dir_for_version, default_data_dir,
-    delete_save_backup as delete_save_backup_files, discover_save_folders, effective_env_prefix,
+    delete_save_backup as delete_save_backup_files, detect_migratable_save_sources,
+    discover_save_folders, effective_env_prefix,
     effective_frame_gen_type, ensure_builtin_profiles, existing_legacy_victory_cache_dir,
+    f10_sync_file_path, has_explicit_launcher_sync_disabled,
     import_save_folder as import_save_folder_files, is_builtin_profile_id, is_minivi_v2_version,
     list_save_backups as list_save_backup_entries, load_config_from, migrate_config_rt_modes,
     normalize_perf_log_share_mode, reconcile_builtin_profiles_for_version,
@@ -37,8 +44,10 @@ use crate::config::{
     restore_save_backup as restore_save_backup_files, sanitize_extra_vars, save_config_to,
     select_profile_in_config, should_auto_run_v1_shader_warmup, sync_victory_menu_file,
     update_custom_profile_in_config, validate_game_dir_path, validate_game_dir_structure,
-    validate_game_exe_path, version_supports_hw_rt, victory_home_dir, InstalledBuild,
-    LaunchProfile, LaunchSettings, LauncherConfig, SaveBackupInfo, SaveFolderInfo,
+    validate_game_exe_path, version_supports_hw_rt, victory_home_dir, v2_saves_slot_dir,
+    F10SettingsSyncedPayload, InstalledBuild, LaunchProfile, LaunchSettings, LauncherConfig,
+    SaveBackupInfo,
+    SaveFolderInfo, SaveMigrationSource,
 };
 use crate::hardware::{
     apply_v2_default_rt_on_build_switch, classify_preset_slug, classify_rt_mode, detect_hardware,
@@ -90,14 +99,14 @@ use crate::telemetry::{
     canonical_perf_log_key, claim_tester_key_remote, classify_exit_status, dispatch_telemetry_ping,
     ensure_telemetry_install_id, extract_crash_diagnostics, extract_lab_run_metadata,
     extract_selected_log_metadata, fetch_my_tester_reports_remote, fetch_online_count,
-    fetch_public_qa_feed_remote, generate_uuid_v4, send_telemetry_ping,
+    fetch_public_qa_feed_remote, generate_uuid_v4, resolve_next_heartbeat_secs,
+    send_telemetry_ping_full,
     should_poll_standalone_online, submit_tester_application_remote, submit_tester_feedback_remote,
     update_tester_name_remote, upload_performance_log_report, verify_tester_key_remote,
     FeedbackLogChoice, PerfLogPromptCandidate, PublicQaFeedResult, SelectedRunMetadata,
     SharePerfLogResult, TelemetryEventKind, TelemetryPreview, TesterApplicationInput,
     TesterApplicationResult, TesterClaimResult, TesterFeedbackInput, TesterFeedbackSubmitResult,
     TesterMyReportsResult, TesterVerifyResult, ONLINE_POLL_INTERVAL_SECS,
-    TELEMETRY_HEARTBEAT_INTERVAL_SECS,
 };
 use crate::updater::{
     check_build_toolchain, check_launcher_update, check_release_install_allowed,
@@ -133,10 +142,86 @@ pub struct BootstrapState {
     pub legacy_cache_dir: Option<String>,
     pub default_data_dir: String,
     pub save_folders: Vec<SaveFolderInfo>,
+    pub migratable_save_sources: Vec<SaveMigrationSource>,
     pub pipeline_sync_status: crate::pipelines::PipelineSyncStatus,
     pub launcher_version: String,
+    pub platform: String,
     pub initial_tab: Option<String>,
     pub relaunched_after_update: bool,
+}
+
+/// Before the game starts under Wine or Proton: a prefix, AMD FSR and the shader compiler.
+#[cfg(not(windows))]
+async fn ensure_linux_deps(app: &AppHandle, build_exe: &Path) -> Result<(), String> {
+    let report = |phase: ProcessPhase, message: &str| {
+        let _ = app.emit(
+            "process-status",
+            ProcessStatusPayload {
+                phase,
+                task_label: message.to_owned(),
+                exit_code: None,
+                message: message.to_owned(),
+            },
+        );
+    };
+    let reported = std::sync::atomic::AtomicBool::new(false);
+    let status = |message: &str| {
+        reported.store(true, std::sync::atomic::Ordering::Relaxed);
+        report(ProcessPhase::HelperRunning, message);
+    };
+
+    let result = async {
+        let runner = crate::wine::active_runner();
+        if crate::wine::is_proton(&runner) && crate::wine::resolve_local_appdata(&runner).is_none() {
+            status("Creating the Proton prefix (first start only)");
+            tokio::task::spawn_blocking(move || {
+                crate::wine::create_missing_proton_prefix(&runner, &crate::wine::which_on_path)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        // Resolved only now: it lives inside the prefix.
+        let home = victory_home_dir();
+        if !linux_deps::is_installed(&home, build_exe.parent()) {
+            linux_deps::install_fsr(&home, &status).await.map_err(|e| {
+                format!("AMD FSR is required on Linux (the 3D world is black without it). {e}")
+            })?;
+        }
+        if let Some(dir) = linux_deps::missing_compiler_dir(build_exe) {
+            linux_deps::install_compiler(dir, &status).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if reported.load(std::sync::atomic::Ordering::Relaxed) {
+        report(ProcessPhase::Idle, "");
+    }
+    result
+}
+
+fn open_in_file_manager(path: &Path, select: bool) {
+    #[cfg(windows)]
+    {
+        if select {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = if select {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(dir);
+        crate::wine::strip_appimage_env(&mut cmd);
+        let _ = cmd.spawn();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +291,7 @@ fn active_build_is_v2(cfg: &LauncherConfig) -> bool {
 
 fn preflight_for_cfg(cfg: &LauncherConfig, hw: &HardwareInfo) -> PreflightReport {
     let active = cfg.active_build();
+    #[cfg(windows)]
     if let Some(build) = active {
         let exe_path = Path::new(&build.exe_path);
         if build_requires_agility_sdk_620(Some(&build.version), Some(exe_path)) {
@@ -254,6 +340,28 @@ fn preflight_for_cfg(cfg: &LauncherConfig, hw: &HardwareInfo) -> PreflightReport
                                 .to_owned();
                     }
                 }
+            }
+        }
+    }
+    // Also respect a user-configured `LARP_FSR_PATH` override in Custom Env Vars for XeSS FG.
+    if !report.pc_host_upscaler_installed {
+        let custom_fsr = cfg.launch_settings.extra_vars.iter().find_map(|ev| {
+            (ev.enabled && ev.key.trim().eq_ignore_ascii_case("LARP_FSR_PATH"))
+                .then(|| ev.value.trim())
+                .filter(|v| !v.is_empty())
+        });
+        if let Some(custom_dir) = custom_fsr {
+            let build_dir = active
+                .map(|b| PathBuf::from(&b.exe_path))
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            if crate::preflight::find_pc_host_upscaler_for_xess(
+                Some(&victory_home_dir()),
+                build_dir.as_deref(),
+                Some(custom_dir),
+            )
+            .is_some()
+            {
+                report.pc_host_upscaler_installed = true;
             }
         }
     }
@@ -310,6 +418,8 @@ async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapStat
     }
     let save_folders =
         discover_save_folders(&runtime_home, cfg_out.launch_settings.data_dir.as_deref());
+    let active_data_dir = resolve_data_dir(&runtime_home, &cfg_out.launch_settings);
+    let migratable_save_sources = detect_migratable_save_sources(&runtime_home, &active_data_dir);
     let relaunched_after_update = std::env::args().any(|a| a == "--updated");
     let is_v2_build = preflight.is_v2_build;
     let recommendation = recommend_settings_for_version(&state.hardware, is_v2_build);
@@ -334,8 +444,10 @@ async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapStat
             .to_string_lossy()
             .into_owned(),
         save_folders,
+        migratable_save_sources,
         pipeline_sync_status: crate::pipelines::read_current_sync_status(),
         launcher_version: env!("CARGO_PKG_VERSION").to_owned(),
+        platform: std::env::consts::OS.to_owned(),
         initial_tab,
         relaunched_after_update,
     })
@@ -349,6 +461,16 @@ async fn list_save_folders(state: State<'_, AppState>) -> Result<Vec<SaveFolderI
         &runtime_home,
         cfg.launch_settings.data_dir.as_deref(),
     ))
+}
+
+#[tauri::command]
+async fn list_migratable_save_sources(
+    state: State<'_, AppState>,
+) -> Result<Vec<SaveMigrationSource>, String> {
+    let cfg = state.config.lock().await.clone();
+    let runtime_home = victory_home_dir();
+    let active_data = resolve_data_dir(&runtime_home, &cfg.launch_settings);
+    Ok(detect_migratable_save_sources(&runtime_home, &active_data))
 }
 
 #[tauri::command]
@@ -432,12 +554,9 @@ async fn delete_save_backup(backup_id: String) -> Result<Vec<SaveBackupInfo>, St
 async fn open_saves_folder(state: State<'_, AppState>) -> Result<(), String> {
     let cfg = state.config.lock().await.clone();
     let runtime_home = victory_home_dir();
-    let dir = resolve_data_dir(&runtime_home, &cfg.launch_settings);
+    let dir = v2_saves_slot_dir(&resolve_data_dir(&runtime_home, &cfg.launch_settings));
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
+    open_in_file_manager(&dir, false);
     Ok(())
 }
 
@@ -482,12 +601,7 @@ async fn open_cache_folder(
             target.display()
         ));
     }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(&target)
-            .spawn();
-    }
+    open_in_file_manager(&target, false);
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -578,10 +692,7 @@ async fn open_mods_folder() -> Result<String, String> {
     let dir = crate::mods::global_mods_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Could not create mods folder {}: {e}", dir.display()))?;
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
+    open_in_file_manager(&dir, false);
     Ok(dir.to_string_lossy().into_owned())
 }
 
@@ -711,15 +822,21 @@ async fn set_title_dir(
     state: State<'_, AppState>,
 ) -> Result<ConfigAndPreflight, String> {
     let trimmed = dir.trim().to_owned();
-    if !trimmed.is_empty() {
-        validate_game_dir_path(Path::new(&trimmed))?;
-    }
-    let mut cfg = state.config.lock().await;
-    cfg.title_dir = if trimmed.is_empty() {
+    let resolved_dir = if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed)
+        let selected = Path::new(&trimmed);
+        validate_game_dir_path(selected)?;
+        // If the user selected a parent folder and `game_scarlett_master.exe` (or
+        // `MicrosoftGame.config`) was auto-detected 1–2 subfolders deep, normalize `title_dir`
+        // directly to that resolved game root so preflight and launch work out of the box.
+        let effective = crate::config::detect_title_executable(selected)
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| selected.to_path_buf());
+        Some(effective.to_string_lossy().into_owned())
     };
+    let mut cfg = state.config.lock().await;
+    cfg.title_dir = resolved_dir;
     cfg.title_exe = None;
     save_config_to(&config_file_path(), &cfg).map_err(|e| format!("{e:#}"))?;
     let preflight = preflight_for_cfg(&cfg, &state.hardware);
@@ -754,6 +871,27 @@ async fn set_title_exe(
     if let Some(parent) = path.parent() {
         cfg.title_dir = Some(parent.to_string_lossy().into_owned());
     }
+    save_config_to(&config_file_path(), &cfg).map_err(|e| format!("{e:#}"))?;
+    let preflight = preflight_for_cfg(&cfg, &state.hardware);
+    Ok(ConfigAndPreflight {
+        config: cfg.clone(),
+        preflight,
+    })
+}
+
+#[tauri::command]
+async fn list_linux_runners() -> Vec<crate::wine::InstalledRunner> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    crate::wine::installed_runners(&home, &crate::wine::which_on_path)
+}
+
+#[tauri::command]
+async fn set_linux_runner(
+    linux_runner: crate::wine::LinuxRunnerConfig,
+    state: State<'_, AppState>,
+) -> Result<ConfigAndPreflight, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.linux_runner = linux_runner;
     save_config_to(&config_file_path(), &cfg).map_err(|e| format!("{e:#}"))?;
     let preflight = preflight_for_cfg(&cfg, &state.hardware);
     Ok(ConfigAndPreflight {
@@ -917,6 +1055,7 @@ async fn auto_tune_for_pc(state: State<'_, AppState>) -> Result<LauncherConfig, 
     tuned.frame_gen_type = effective_frame_gen_type(
         &tuned.frame_gen_type,
         state.hardware.gpu.supports_dlss_fg,
+        tuned.mfg_unlocker && state.hardware.gpu.vendor == crate::hardware::GpuVendor::Nvidia,
     )
     .to_owned();
     if crate::config::is_minivi_v2_1_or_newer(active_ver.as_deref()) {
@@ -1273,6 +1412,8 @@ async fn launch_play(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     cfg.launch_settings.frame_gen_type = effective_frame_gen_type(
         &cfg.launch_settings.frame_gen_type,
         state.hardware.gpu.supports_dlss_fg,
+        cfg.launch_settings.mfg_unlocker
+            && state.hardware.gpu.vendor == crate::hardware::GpuVendor::Nvidia,
     )
     .to_owned();
     let build = cfg
@@ -1282,6 +1423,9 @@ async fn launch_play(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     if !build_exe.is_file() {
         return Err("The selected MiniXS build is missing on disk.".to_owned());
     }
+
+    #[cfg(not(windows))]
+    ensure_linux_deps(&app, &build_exe).await?;
 
     // Ensure v2.0 builds always have D3D12 Agility SDK 1.620+ right before launching (instant copy
     // from shared cache / sibling build folder, or auto-run `MiniVI.exe get-d3d12` + cache it).
@@ -1360,12 +1504,31 @@ async fn launch_play(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     let prefix = effective_env_prefix(&effective_settings, &runtime_home);
 
     let is_v2_build = build_requires_agility_sdk_620(Some(&build.version), Some(&build_exe));
-    let mut play_args =
-        build_play_args_for_build(&title_exe, &effective_settings, prefix, is_v2_build);
+    let mut play_args = build_play_args_for_build_version(
+        &title_exe,
+        &effective_settings,
+        prefix,
+        is_v2_build,
+        Some(&build.version),
+    );
     let mut extra_env = build_play_env(&runtime_home, &effective_settings);
     if is_lab_run {
         apply_portwatch_lab_isolation(&mut play_args, &mut extra_env);
+        extra_env.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("LARP_LAUNCHER_SYNC")
+                && !k.eq_ignore_ascii_case("LARP_F10_SYNC_PATH")
+        });
     }
+    let f10_sync_path = if !is_lab_run && !has_explicit_launcher_sync_disabled(&effective_settings) {
+        let p = f10_sync_file_path(&runtime_home, &effective_settings);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&p);
+        Some(p)
+    } else {
+        None
+    };
     let play_label = format!("MiniXS ({})", build.version);
 
     // Fire-and-forget opt-in anonymous presence/telemetry ping (never blocks launch).
@@ -1451,6 +1614,7 @@ async fn launch_play(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
         minivi_version: build.version.clone(),
         active_profile_id: cfg.active_profile_id.clone(),
         build_sha: Some(build.sha256.clone()),
+        f10_sync_path,
     };
 
     if should_auto_warm {
@@ -1545,6 +1709,175 @@ async fn run_helper(
         .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
         .unwrap_or("MiniXS.exe")
         .to_owned();
+
+    #[cfg(not(windows))]
+    if matches!(
+        action.as_str(),
+        "preload" | "full-preload" | "prewarm-exit" | "get-fsr"
+    ) {
+        ensure_linux_deps(&app, &build_exe).await?;
+        if action == "get-fsr" {
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(windows))]
+    if action == "get-dlss" {
+        let task_label = "Install NVIDIA DLSS / Streamline SDK".to_owned();
+        let emit_status = |phase: ProcessPhase, exit_code: Option<i32>, message: &str| {
+            let _ = app.emit(
+                "process-status",
+                ProcessStatusPayload {
+                    phase,
+                    task_label: task_label.clone(),
+                    exit_code,
+                    message: message.to_owned(),
+                },
+            );
+        };
+        let emit_log = |text: String| {
+            let entry = ProcessLogLine {
+                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                stream: "launcher".to_owned(),
+                text,
+            };
+            let _ = app.emit("process-log", &entry);
+        };
+
+        let runner_cfg = crate::wine::active_runner();
+        if crate::wine::is_proton(&runner_cfg)
+            && crate::wine::resolve_local_appdata(&runner_cfg).is_none()
+        {
+            emit_status(
+                ProcessPhase::HelperRunning,
+                None,
+                "Creating the Proton prefix (first start only)...",
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::wine::create_missing_proton_prefix(&runner_cfg, &crate::wine::which_on_path)
+            })
+            .await
+            .map_err(|e| format!("Proton prefix creation failed: {e}"))??;
+        }
+
+        let home = victory_home_dir();
+        emit_log(format!(
+            "[launcher] Downloading NVIDIA Streamline v2.14.16 into {}/nvidia-sdk/Streamline/bin/x64...",
+            home.display()
+        ));
+        let res = linux_deps::install_dlss(&home, |msg| {
+            emit_status(ProcessPhase::HelperRunning, None, msg);
+        })
+        .await;
+
+        return match res {
+            Ok(extracted) => {
+                let msg = format!(
+                    "Installed NVIDIA Streamline SDK ({} DLLs: {}).",
+                    extracted.len(),
+                    extracted.join(", ")
+                );
+                emit_log(format!("[launcher] {msg}"));
+                emit_status(ProcessPhase::ExitedOk, Some(0), &msg);
+                Ok(())
+            }
+            Err(err) => {
+                emit_log(format!("[launcher] NVIDIA DLSS install failed: {err}"));
+                emit_status(ProcessPhase::ExitedWithError, Some(1), &err);
+                Err(err)
+            }
+        };
+    }
+
+    #[cfg(not(windows))]
+    if action == "get-mfg" {
+        let task_label = "Install MFG Unlocker v1.7.2".to_owned();
+        let emit_status = |phase: ProcessPhase, exit_code: Option<i32>, message: &str| {
+            let _ = app.emit(
+                "process-status",
+                ProcessStatusPayload {
+                    phase,
+                    task_label: task_label.clone(),
+                    exit_code,
+                    message: message.to_owned(),
+                },
+            );
+        };
+        let emit_log = |text: String| {
+            let entry = ProcessLogLine {
+                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                stream: "launcher".to_owned(),
+                text,
+            };
+            let _ = app.emit("process-log", &entry);
+        };
+
+        let runner_cfg = crate::wine::active_runner();
+        if crate::wine::is_proton(&runner_cfg)
+            && crate::wine::resolve_local_appdata(&runner_cfg).is_none()
+        {
+            emit_status(
+                ProcessPhase::HelperRunning,
+                None,
+                "Creating the Proton prefix (first start only)...",
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::wine::create_missing_proton_prefix(&runner_cfg, &crate::wine::which_on_path)
+            })
+            .await
+            .map_err(|e| format!("Proton prefix creation failed: {e}"))??;
+        }
+
+        let home = victory_home_dir();
+        emit_log(format!(
+            "[launcher] Downloading MFG Unlocker v1.7.2 into {}/mfg-unlocker...",
+            home.display()
+        ));
+        let res = linux_deps::install_mfg(&home, |msg| {
+            emit_status(ProcessPhase::HelperRunning, None, msg);
+        })
+        .await;
+
+        return match res {
+            Ok(extracted) => {
+                let msg = format!(
+                    "Installed MFG Unlocker v1.7.2 ({}).",
+                    extracted.join(", ")
+                );
+                emit_log(format!("[launcher] {msg}"));
+                emit_status(ProcessPhase::ExitedOk, Some(0), &msg);
+                Ok(())
+            }
+            Err(err) => {
+                emit_log(format!("[launcher] MFG Unlocker install failed: {err}"));
+                emit_status(ProcessPhase::ExitedWithError, Some(1), &err);
+                Err(err)
+            }
+        };
+    }
+
+    #[cfg(not(windows))]
+    if action == "get-d3d12" {
+        // Under Wine/Proton, Direct3D 12 is provided natively by vkd3d-proton; Windows Agility SDK
+        // is not used and invoking `MiniXS.exe get-d3d12` under Proton would fail on powershell.exe.
+        let msg = "Skipped on Linux: Direct3D 12 is provided natively by vkd3d-proton (Windows Agility SDK is not needed).";
+        let entry = ProcessLogLine {
+            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            stream: "launcher".to_owned(),
+            text: format!("[launcher] {msg}"),
+        };
+        let _ = app.emit("process-log", &entry);
+        let _ = app.emit(
+            "process-status",
+            ProcessStatusPayload {
+                phase: ProcessPhase::ExitedOk,
+                task_label: "D3D12 Runtime (vkd3d-proton)".to_owned(),
+                exit_code: Some(0),
+                message: msg.to_owned(),
+            },
+        );
+        return Ok(());
+    }
 
     let runtime_home = victory_home_dir();
     let extra_env = build_play_env(&runtime_home, &cfg.launch_settings);
@@ -1727,6 +2060,39 @@ async fn run_helper(
     }
 
     let (args, phase, label) = match action.as_str() {
+        "prewarm-exit" => {
+            let title_exe = crate::config::resolve_title_executable(
+                cfg.title_dir.as_deref(),
+                cfg.title_exe.as_deref(),
+            )
+            .ok_or_else(|| {
+                "Pick your game folder or game .exe in Setup before pre-warming pipelines."
+                    .to_owned()
+            })?;
+            let is_v2 = is_minivi_v2_version(Some(&build.version));
+            let prefix = effective_env_prefix(&cfg.launch_settings, &runtime_home);
+            let mut prewarm_settings = cfg.launch_settings.clone();
+            prewarm_settings.preload_before_launch = true;
+            prewarm_settings.frame_gen_type = effective_frame_gen_type(
+                &prewarm_settings.frame_gen_type,
+                state.hardware.gpu.supports_dlss_fg,
+                prewarm_settings.mfg_unlocker
+                    && state.hardware.gpu.vendor == crate::hardware::GpuVendor::Nvidia,
+            )
+            .to_owned();
+            let play_args = build_play_args_for_build_version(
+                &title_exe,
+                &prewarm_settings,
+                prefix,
+                is_v2,
+                Some(&build.version),
+            );
+            (
+                play_args,
+                ProcessPhase::Preloading,
+                "Pre-warm Pipelines & Exit (play --preload)".to_owned(),
+            )
+        }
         "full-preload" => {
             let title_dir = cfg
                 .title_dir
@@ -1773,6 +2139,128 @@ async fn run_helper(
     )
     .await
     .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn dismiss_banner(
+    banner_id: String,
+    state: State<'_, AppState>,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state.config.lock().await;
+    if crate::config::record_dismissed_banner(&mut cfg, &banner_id) {
+        save_config_to(&config_file_path(), &cfg).map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+async fn reset_dismissed_banners(state: State<'_, AppState>) -> Result<LauncherConfig, String> {
+    let mut cfg = state.config.lock().await;
+    if !cfg.dismissed_banner_ids.is_empty() {
+        cfg.dismissed_banner_ids.clear();
+        save_config_to(&config_file_path(), &cfg).map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+async fn get_controls_ini(
+    state: State<'_, AppState>,
+) -> Result<crate::controls::ControlsIniState, String> {
+    let cfg = state.config.lock().await.clone();
+    let path = crate::controls::resolve_controls_ini_path(&victory_home_dir(), &cfg.launch_settings);
+    Ok(crate::controls::read_controls_ini_at(&path))
+}
+
+#[tauri::command]
+async fn set_control_binding(
+    key: String,
+    value: String,
+    state: State<'_, AppState>,
+) -> Result<crate::controls::ControlsIniState, String> {
+    let cfg = state.config.lock().await.clone();
+    let path = crate::controls::resolve_controls_ini_path(&victory_home_dir(), &cfg.launch_settings);
+    crate::controls::set_control_binding_at(&path, &key, &value)
+}
+
+#[tauri::command]
+async fn apply_controls_layout(
+    layout: String,
+    state: State<'_, AppState>,
+) -> Result<crate::controls::ControlsIniState, String> {
+    let mut cfg = state.config.lock().await;
+    let norm = crate::config::normalize_keyboard_layout(&layout);
+    if cfg.launch_settings.keyboard_layout != norm {
+        let mut next = cfg.launch_settings.clone();
+        next.keyboard_layout = norm.to_owned();
+        crate::config::apply_launch_settings_to_config(&mut cfg, next);
+        let _ = save_config_to(&config_file_path(), &cfg);
+    }
+    let path = crate::controls::resolve_controls_ini_path(&victory_home_dir(), &cfg.launch_settings);
+    crate::controls::apply_controls_layout_at(&path, norm)
+}
+
+#[tauri::command]
+async fn set_controls_scroll_scope_zoom(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<crate::controls::ControlsIniState, String> {
+    let mut cfg = state.config.lock().await;
+    if cfg.launch_settings.scroll_scope_zoom != Some(enabled) {
+        let mut next = cfg.launch_settings.clone();
+        next.scroll_scope_zoom = Some(enabled);
+        crate::config::apply_launch_settings_to_config(&mut cfg, next);
+        let _ = save_config_to(&config_file_path(), &cfg);
+    }
+    let path = crate::controls::resolve_controls_ini_path(&victory_home_dir(), &cfg.launch_settings);
+    crate::controls::set_scroll_scope_zoom_at(&path, enabled)
+}
+
+#[tauri::command]
+async fn reset_controls_preset(
+    preset: String,
+    layout: String,
+    state: State<'_, AppState>,
+) -> Result<crate::controls::ControlsIniState, String> {
+    let mut cfg = state.config.lock().await;
+    let norm = crate::config::normalize_keyboard_layout(&layout);
+    if cfg.launch_settings.keyboard_layout != norm {
+        let mut next = cfg.launch_settings.clone();
+        next.keyboard_layout = norm.to_owned();
+        crate::config::apply_launch_settings_to_config(&mut cfg, next);
+        let _ = save_config_to(&config_file_path(), &cfg);
+    }
+    let path = crate::controls::resolve_controls_ini_path(&victory_home_dir(), &cfg.launch_settings);
+    crate::controls::reset_controls_preset_at(&path, &preset, norm)
+}
+
+#[tauri::command]
+async fn open_controls_ini_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let cfg = state.config.lock().await.clone();
+    let path = crate::controls::resolve_controls_ini_path(&victory_home_dir(), &cfg.launch_settings);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        if path.is_file() {
+            open_in_file_manager(&path, true);
+        } else {
+            open_in_file_manager(parent, false);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_f10_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<F10SettingsSyncedPayload>, String> {
+    let sync_path = {
+        let cfg = state.config.lock().await;
+        f10_sync_file_path(&victory_home_dir(), &cfg.launch_settings)
+    };
+    crate::runner::sync_f10_settings_from_disk(&app, &sync_path)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -2019,12 +2507,7 @@ async fn export_report_bundle(state: State<'_, AppState>) -> Result<ReportBundle
     };
     let result = export_report_zip(&input, None).map_err(|e| format!("{e:#}"))?;
 
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", result.zip_path))
-            .spawn();
-    }
+    open_in_file_manager(Path::new(&result.zip_path), true);
 
     Ok(result)
 }
@@ -2039,10 +2522,7 @@ async fn open_victory_logs_folder() -> Result<(), String> {
         let _ = std::fs::create_dir_all(&victory_logs);
         victory_logs
     };
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
+    open_in_file_manager(&dir, false);
     Ok(())
 }
 
@@ -2105,10 +2585,7 @@ async fn copy_screenshot_to_clipboard(path: String) -> Result<(), String> {
 async fn open_screenshots_folder() -> Result<(), String> {
     let dir = screenshots_dir(&victory_home_dir());
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
+    open_in_file_manager(&dir, false);
     Ok(())
 }
 
@@ -2977,7 +3454,7 @@ async fn list_feedback_log_choices(
         let ver = meta
             .minivi_version
             .clone()
-            .unwrap_or_else(|| "MiniVI".to_owned());
+            .unwrap_or_else(|| "MiniXS".to_owned());
         let res_part = meta
             .res
             .as_deref()
@@ -3264,21 +3741,12 @@ async fn reveal_presentmon_csv(csv_path: Option<String>) -> Result<(), String> {
         .map(PathBuf::from)
         .filter(|p| p.is_file());
 
-    #[cfg(windows)]
-    {
-        if let Some(file_path) = target {
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(format!("/select,{}", file_path.display()))
-                .spawn();
-        } else {
-            let dir = victory_home_dir().join("lab_runs");
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = target;
+    if let Some(file_path) = target {
+        open_in_file_manager(&file_path, true);
+    } else {
+        let dir = victory_home_dir().join("lab_runs");
+        let _ = std::fs::create_dir_all(&dir);
+        open_in_file_manager(&dir, false);
     }
     Ok(())
 }
@@ -3612,45 +4080,40 @@ pub fn run() {
                 }
             }
 
-            // Fire-and-forget app_open presence/telemetry ping (only if user opted in).
-            // Piggybacks `online` from the POST /ping response when available.
+            // Fire-and-forget app_open presence/telemetry ping followed by the heartbeat loop
+            // (only sends when opted in). Respects optional server-side `next_heartbeat_secs`
+            // (clamped 60..=600s, defaulting to 270s inside the Worker's 360s ONLINE_WINDOW_SECS)
+            // and piggybacks the live `online` count from POST /ping with zero extra GET /online calls.
             let startup_hw_hb = startup_hw.clone();
-            let startup_app_handle = app.handle().clone();
+            let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                if let Some(count) = send_telemetry_ping(
+                let initial_resp = send_telemetry_ping_full(
                     &startup_cfg,
                     &startup_hw,
                     env!("CARGO_PKG_VERSION"),
                     TelemetryEventKind::AppOpen,
                 )
-                .await
-                {
-                    let _ = startup_app_handle.emit("online-count-updated", count);
+                .await;
+                if let Some(count) = initial_resp.as_ref().and_then(|r| r.online) {
+                    let _ = handle.emit("online-count-updated", count);
                 }
-            });
-
-            // Lightweight 4-minute (240s) heartbeat while the launcher is open (only sends when
-            // opted in) — safely inside the Worker's 5-minute (300s) ONLINE NOW window, and
-            // piggybacks the live `online` count from POST /ping with zero extra GET /online calls.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-                    TELEMETRY_HEARTBEAT_INTERVAL_SECS,
-                ));
-                ticker.tick().await; // skip immediate tick (covered by AppOpen above)
+                let mut next_sleep_secs =
+                    resolve_next_heartbeat_secs(initial_resp.and_then(|r| r.next_heartbeat_secs));
                 loop {
-                    ticker.tick().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(next_sleep_secs)).await;
                     let cfg_snapshot = handle.state::<AppState>().config.lock().await.clone();
-                    if let Some(count) = send_telemetry_ping(
+                    let resp = send_telemetry_ping_full(
                         &cfg_snapshot,
                         &startup_hw_hb,
                         env!("CARGO_PKG_VERSION"),
                         TelemetryEventKind::Heartbeat,
                     )
-                    .await
-                    {
+                    .await;
+                    if let Some(count) = resp.as_ref().and_then(|r| r.online) {
                         let _ = handle.emit("online-count-updated", count);
                     }
+                    next_sleep_secs =
+                        resolve_next_heartbeat_secs(resp.and_then(|r| r.next_heartbeat_secs));
                 }
             });
 
@@ -3690,7 +4153,17 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
+            dismiss_banner,
+            reset_dismissed_banners,
+            get_controls_ini,
+            set_control_binding,
+            apply_controls_layout,
+            set_controls_scroll_scope_zoom,
+            reset_controls_preset,
+            open_controls_ini_folder,
+            sync_f10_settings,
             list_save_folders,
+            list_migratable_save_sources,
             list_save_backups,
             create_save_backup,
             restore_save_backup,
@@ -3719,6 +4192,8 @@ pub fn run() {
             get_toolchain_status,
             set_title_dir,
             set_title_exe,
+            set_linux_runner,
+            list_linux_runners,
             save_launch_settings,
             select_profile,
             create_profile,

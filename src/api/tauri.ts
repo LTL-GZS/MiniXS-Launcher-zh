@@ -8,13 +8,17 @@ import type {
   BuildToolchainStatus,
   ClearCacheResult,
   ConfigAndPreflight,
+  ControlsIniState,
   DoctorBadge,
   DoctorReport,
+  F10SettingsSyncedPayload,
   FeedbackLogChoice,
   LabRunReadyEvent,
   LabRunRecord,
   LauncherAdvisories,
   LauncherConfig,
+  InstalledRunner,
+  LinuxRunnerConfig,
   LauncherUpdateInfo,
   LauncherUpdateProgress,
   LaunchSettings,
@@ -39,6 +43,7 @@ import type {
   ReportPreview,
   SaveBackupInfo,
   SaveFolderInfo,
+  SaveMigrationSource,
   ScreenshotInfo,
   SendReportResult,
   SharePerfLogRequest,
@@ -59,6 +64,8 @@ import type {
 export const api = {
   getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
   listSaveFolders: () => invoke<SaveFolderInfo[]>("list_save_folders"),
+  listMigratableSaveSources: () =>
+    invoke<SaveMigrationSource[]>("list_migratable_save_sources"),
   listSaveBackups: () => invoke<SaveBackupInfo[]>("list_save_backups"),
   createSaveBackup: (label?: string | null) =>
     invoke<SaveBackupInfo>("create_save_backup", { label: label ?? null }),
@@ -107,6 +114,9 @@ export const api = {
   refreshPreflight: () => invoke<PreflightReport>("refresh_preflight"),
   getToolchainStatus: () => invoke<BuildToolchainStatus>("get_toolchain_status"),
   setTitleDir: (dir: string) => invoke<ConfigAndPreflight>("set_title_dir", { dir }),
+  listLinuxRunners: () => invoke<InstalledRunner[]>("list_linux_runners"),
+  setLinuxRunner: (linuxRunner: LinuxRunnerConfig) =>
+    invoke<ConfigAndPreflight>("set_linux_runner", { linuxRunner }),
   setTitleExe: (exePath: string) => invoke<ConfigAndPreflight>("set_title_exe", { exePath }),
   saveLaunchSettings: (settings: LaunchSettings) =>
     invoke<LauncherConfig>("save_launch_settings", { settings }),
@@ -299,6 +309,22 @@ export const api = {
   stopPresentmonCapture: () =>
     invoke<PresentMonRecordingState>("stop_presentmon_capture_cmd"),
 
+  dismissBanner: (bannerId: string) =>
+    invoke<LauncherConfig>("dismiss_banner", { bannerId }),
+  resetDismissedBanners: () => invoke<LauncherConfig>("reset_dismissed_banners"),
+  getControlsIni: () => invoke<ControlsIniState>("get_controls_ini"),
+  setControlBinding: (key: string, value: string) =>
+    invoke<ControlsIniState>("set_control_binding", { key, value }),
+  applyControlsLayout: (layout: string) =>
+    invoke<ControlsIniState>("apply_controls_layout", { layout }),
+  setControlsScrollScopeZoom: (enabled: boolean) =>
+    invoke<ControlsIniState>("set_controls_scroll_scope_zoom", { enabled }),
+  resetControlsPreset: (preset: string, layout: string) =>
+    invoke<ControlsIniState>("reset_controls_preset", { preset, layout }),
+  openControlsIniFolder: () => invoke<void>("open_controls_ini_folder"),
+
+  syncF10Settings: () => invoke<F10SettingsSyncedPayload | null>("sync_f10_settings"),
+
   onProcessLog: (cb: (line: ProcessLogLine) => void): Promise<UnlistenFn> =>
     listen<ProcessLogLine>("process-log", (e) => cb(e.payload)),
 
@@ -340,4 +366,7 @@ export const api = {
 
   onDoctorReportReady: (cb: (report: DoctorReport) => void): Promise<UnlistenFn> =>
     listen<DoctorReport>("doctor-report-ready", (e) => cb(e.payload)),
+
+  onF10SettingsSynced: (cb: (payload: F10SettingsSyncedPayload) => void): Promise<UnlistenFn> =>
+    listen<F10SettingsSyncedPayload>("f10-settings-synced", (e) => cb(e.payload)),
 };

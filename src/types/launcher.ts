@@ -41,15 +41,32 @@ export interface LaunchSettings {
   resolution: "1440" | "1080to1440" | "4k" | string;
   series_s_res: "1080" | "900" | "720" | "626" | "540" | string;
   upscaler: "dlss" | "fsr" | "off" | string;
-  dlss_mode: "dlaa" | "quality" | "balanced" | "performance" | "off" | string;
+  dlss_mode:
+    | "dlaa"
+    | "ultra-quality"
+    | "quality"
+    | "balanced"
+    | "performance"
+    | "ultra-performance"
+    | "off"
+    | string;
   frame_gen: "off" | "auto" | "2x" | "3x" | "4x" | string;
   frame_gen_type: "auto" | "dlss" | "fsr" | "xess" | string;
+  dlss_fg_backend?: "auto" | "ngx" | "streamline" | string;
+  fsr_version?: "auto" | "3.1" | "4.0" | string;
+  fsr_fg_version?: "auto" | "3.1" | "4.0" | string;
+  reflex_sleep?: boolean;
+  mfg_unlocker?: boolean;
   frame_gen_ready: boolean;
   ray_tracing: boolean;
   ray_tracing_mode?: "off" | "sw" | "hw" | string;
   fullscreen: boolean;
   hdr?: boolean;
   stats_overlay: boolean;
+  overlay_mode?: "off" | "full" | "mini" | string;
+  overlay_corner?: "tl" | "tr" | "bl" | "br" | string;
+  gamepad_hide_cursor?: boolean;
+  weather_fix?: boolean;
   fps_limit: number;
   preload_before_launch: boolean;
   auto_preload_first_run: boolean;
@@ -61,6 +78,13 @@ export interface LaunchSettings {
   gpu_adapter: string | null;
   skip_intro: boolean;
   mouse_keyboard: boolean;
+  keyboard_driving?: boolean;
+  keyboard_layout?: "auto" | "qwerty" | "azerty" | "qwertz" | string;
+  scroll_scope_zoom?: boolean | null;
+  fov_third_on_foot?: number | null;
+  fov_third_vehicle?: number | null;
+  fov_first_on_foot?: number | null;
+  fov_first_vehicle?: number | null;
   cache_dir: string | null;
   data_dir: string | null;
   env_prefix: "auto" | "VICTORY_" | "MINIVI_" | string;
@@ -84,6 +108,13 @@ export interface SaveBackupInfo {
   created_epoch_secs: number;
   file_count: number;
   total_bytes: number;
+}
+
+export interface SaveMigrationSource {
+  kind: "larpcity" | "legacy_v1" | string;
+  label: string;
+  path: string;
+  file_count: number;
 }
 
 export interface ModEntry {
@@ -135,7 +166,23 @@ export interface InstalledBuild {
   installed_at: string;
 }
 
+export type RunnerKind = "auto" | "wine" | "umu" | "proton" | "custom";
+
+export interface InstalledRunner {
+  label: string;
+  kind: RunnerKind;
+  command: string;
+}
+
+export interface LinuxRunnerConfig {
+  kind: RunnerKind;
+  command: string | null;
+  prefix: string | null;
+  env: [string, string][];
+}
+
 export interface LauncherConfig {
+  linux_runner: LinuxRunnerConfig;
   title_dir: string | null;
   title_exe: string | null;
   active_build_id: string | null;
@@ -171,6 +218,7 @@ export interface LauncherConfig {
   nv_shader_heap_applied_exe?: string | null;
   nv_shader_heap_applied_mb?: number | null;
   share_pipeline_hashes?: boolean | null;
+  dismissed_banner_ids?: string[];
 }
 
 export type CheckStatus = "ok" | "warning" | "missing" | "corrupt" | "optional";
@@ -192,6 +240,9 @@ export interface PreflightReport {
   is_v2_build?: boolean;
   xess_fg_installed?: boolean;
   xess_fg_expected_dir?: string | null;
+  pc_host_upscaler_installed?: boolean;
+  dlss_sdk_installed?: boolean;
+  mfg_unlocker_installed?: boolean;
   items: PreflightItem[];
   mod_proxy_dlls: string[];
 }
@@ -359,6 +410,7 @@ export interface LauncherUpdateProgress {
 }
 
 export interface AdvisoryBanner {
+  id?: string;
   severity: "info" | "warn" | "error" | string;
   title: string;
   message: string;
@@ -416,6 +468,21 @@ export interface PipelineSyncResult {
   message: string;
 }
 
+export interface ControlsIniState {
+  path: string;
+  exists: boolean;
+  profile: "modern" | "classic" | "custom" | string;
+  layout: "auto" | "qwerty" | "azerty" | "qwertz" | string;
+  scroll_scope_zoom: boolean;
+  bindings: Record<string, string>;
+}
+
+export interface F10SettingsSyncedPayload {
+  settings: LaunchSettings;
+  changed_keys: string[];
+  active_profile_id: string;
+}
+
 export interface BootstrapState {
   hardware: HardwareInfo;
   recommendation: HardwareRecommendation;
@@ -432,8 +499,10 @@ export interface BootstrapState {
   legacy_cache_dir?: string | null;
   default_data_dir: string;
   save_folders: SaveFolderInfo[];
+  migratable_save_sources?: SaveMigrationSource[];
   pipeline_sync_status?: PipelineSyncStatus;
   launcher_version: string;
+  platform: "windows" | "linux" | string;
   initial_tab: NavTab | null;
   relaunched_after_update: boolean;
 }

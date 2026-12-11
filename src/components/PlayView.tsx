@@ -4,21 +4,37 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   Camera,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
+  FileArchive,
   FlaskConical,
   FolderOpen,
   Info,
   Play,
   Sparkles,
   Square,
+  Stethoscope,
   Trash2,
   X,
 } from "lucide-react";
 
-import { PreloadProgressBar } from "./PreloadProgressBar";
+import { MemoryBudgetBar } from "./MemoryBudgetBar";
+import {
+  PreloadProgressBar,
+  ShaderCompileWaitNotice,
+  isShaderWorkActiveInLogs,
+} from "./PreloadProgressBar";
+import { resolveSelectedGpu } from "../utils/memoryEstimate";
+import {
+  fetchPlayabilityGpusSession,
+  getCachedPlayabilityGpus,
+  resolvePlayabilityAction,
+  type PlayabilityGpuEntry,
+} from "../utils/playability";
 import {
   extractReleaseSummaryLine,
   filterVisibleMiniViReleases,
@@ -26,7 +42,9 @@ import {
   pickRecommendedStableRelease,
 } from "../utils/updates";
 import type {
+  AdvisoryBanner,
   BuildToolchainStatus,
+  DoctorReport,
   HardwareInfo,
   LabRunReadyEvent,
   LauncherAdvisories,
@@ -40,6 +58,7 @@ import type {
   PreloadProgressPayload,
   PresentMonRecordingState,
   PresentMonStatus,
+  ProcessLogLine,
   ProcessStatusPayload,
   SourceBuildProgress,
   SourceCommitInfo,
@@ -89,6 +108,7 @@ interface PlayViewProps {
   onGrantPresentMonEtw: () => void;
   onApplyNvShaderHeap: () => void;
   onApplySafeNvProfile: () => void;
+  isWindows: boolean;
   labRunReady: LabRunReadyEvent | null;
   onOpenLabRunReady: (runId: string) => void;
   onDismissLabRunReady: () => void;
@@ -105,6 +125,13 @@ interface PlayViewProps {
   modsState?: ModsState | null;
   modsBusy?: boolean;
   onDisableWinmmProxy?: () => void;
+  onDismissBanner: (bannerId: string) => void;
+  sessionLogs?: ProcessLogLine[];
+  lastCrashDoctor?: DoctorReport | null;
+  onOpenDoctorReport?: (report: DoctorReport) => void;
+  onDismissLastCrashDoctor?: () => void;
+  onCopyDoctorReport?: (report: DoctorReport) => Promise<void>;
+  onExportReportZip?: () => void;
 }
 
 const PORTWATCH_LAB_URL = "https://portwatch-vi.xyz/lab/";
@@ -179,6 +206,12 @@ function resolveBannerSize(
     return "hero";
   }
   return fallback;
+}
+
+function advisoryBannerId(prefix: "top" | "inline", b: AdvisoryBanner): string {
+  const explicit = b.id?.trim();
+  if (explicit) return explicit;
+  return `${prefix}:${(b.title ?? "").trim()}|${(b.message ?? "").trim()}|${(b.cta_url ?? "").trim()}`;
 }
 
 function statusMeta(
@@ -261,6 +294,14 @@ export function PlayView({
   modsState = null,
   modsBusy = false,
   onDisableWinmmProxy,
+  onDismissBanner,
+  sessionLogs = [],
+  lastCrashDoctor = null,
+  onOpenDoctorReport,
+  onDismissLastCrashDoctor,
+  onCopyDoctorReport,
+  onExportReportZip,
+  isWindows,
 }: PlayViewProps) {
   const [paneMode, setPaneMode] = useState<"releases" | "source">("releases");
   const releasesPaneRef = useRef<HTMLElement | null>(null);
@@ -271,15 +312,30 @@ export function PlayView({
   const [preflightExpanded, setPreflightExpanded] = useState(false);
   const [buildsExpanded, setBuildsExpanded] = useState(false);
   const [versionPickerOpen, setVersionPickerOpen] = useState(false);
-  const [dismissedV2Notice, setDismissedV2Notice] = useState(false);
-  const [dismissedTesterPill, setDismissedTesterPill] = useState(false);
+  const [dismissedStatusKey, setDismissedStatusKey] = useState<string | null>(null);
   const [dismissedColdNoticeFor, setDismissedColdNoticeFor] = useState<string | null>(null);
   const [dontShowColdForVersion, setDontShowColdForVersion] = useState(false);
-  const [dismissedCommitWarn, setDismissedCommitWarn] = useState(false);
-  const [dismissedEtwBanner, setDismissedEtwBanner] = useState(false);
-  const [dismissedSafeProfileTip, setDismissedSafeProfileTip] = useState(false);
-  const [dismissedNvHeapBanner, setDismissedNvHeapBanner] = useState(false);
+  const [copiedDoctorCrash, setCopiedDoctorCrash] = useState(false);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [playabilityGpus, setPlayabilityGpus] = useState<PlayabilityGpuEntry[] | null>(() => {
+    const cached = getCachedPlayabilityGpus();
+    return cached ?? null;
+  });
+
+  useEffect(() => {
+    let active = true;
+    fetchPlayabilityGpusSession().then((gpus) => {
+      if (active) {
+        setPlayabilityGpus(gpus);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const dismissedBannerIds = new Set(config.dismissed_banner_ids ?? []);
+  const isBannerDismissed = (id: string) => dismissedBannerIds.has(id);
 
   useEffect(() => {
     if (!presentMonRecording.active) return;
@@ -307,6 +363,11 @@ export function PlayView({
     processStatus.phase === "running" ||
     processStatus.phase === "preloading" ||
     processStatus.phase === "helper_running";
+  const isGameRunning = processStatus.phase === "running";
+  const showLiveShaderWait =
+    !preloadProgress?.active &&
+    (processStatus.phase === "running" || processStatus.phase === "preloading") &&
+    isShaderWorkActiveInLogs(sessionLogs);
 
   const activeBuild = config.builds.find((b) => b.id === config.active_build_id) ?? null;
   const activeBuildVersion = activeBuild?.version?.trim() || null;
@@ -413,6 +474,9 @@ export function PlayView({
 
   const latestCommit = commits[0] ?? null;
   const st = statusMeta(processStatus, preflight.ready_to_play);
+  const statusKey = `${processStatus.phase}:${processStatus.exit_code ?? ""}:${st.label}`;
+  const isErrorStatus = processStatus.phase === "exited_with_error";
+  const showStatusPill = dismissedStatusKey !== statusKey;
 
   const handleSwitchToRecommended = () => {
     if (!recommendedRelease) return;
@@ -502,16 +566,315 @@ export function PlayView({
       item.status === "warning"
   );
 
-  const gpuLacksMeshShaders = hardware.gpu.supports_mesh_shaders === false;
+  const selectedGpu = resolveSelectedGpu(hardware, config.launch_settings.gpu_adapter);
+  const playabilityAction = resolvePlayabilityAction(selectedGpu.name, playabilityGpus);
+  const gpuLacksMeshShaders = selectedGpu.supports_mesh_shaders === false;
   const compatibleAltGpu = gpuLacksMeshShaders
     ? hardware.all_gpus.find(
-        (g) => g.supports_mesh_shaders !== false && g.name !== hardware.gpu.name
+        (g) => g.supports_mesh_shaders !== false && g.name !== selectedGpu.name
       ) ?? null
     : null;
 
+  const remoteTopAdvisory =
+    advisories?.global_banner?.placement === "top" &&
+    (advisories.global_banner.title?.trim() || advisories.global_banner.message?.trim())
+      ? advisories.global_banner
+      : null;
+  const remoteTopColor: BannerColor = remoteTopAdvisory
+    ? resolveBannerColor(remoteTopAdvisory.color, remoteTopAdvisory.severity, "purple")
+    : "purple";
+  const isEmergencyTopAdvisory =
+    remoteTopAdvisory != null && (remoteTopColor === "red" || remoteTopColor === "amber");
+
+  const topBannerId = remoteTopAdvisory
+    ? advisoryBannerId("top", remoteTopAdvisory)
+    : "builtin:portwatch-lab-v2";
+  const showTopAnnouncement = !isBannerDismissed(topBannerId);
+
+  const inlineGlobalAdvisory =
+    advisories?.global_banner?.message && advisories.global_banner.placement !== "top"
+      ? advisories.global_banner
+      : null;
+  const inlineBannerId = inlineGlobalAdvisory
+    ? advisoryBannerId("inline", inlineGlobalAdvisory)
+    : null;
+  const showInlineAnnouncement =
+    inlineGlobalAdvisory != null && inlineBannerId != null && !isBannerDismissed(inlineBannerId);
+
+  const gpuCompatBannerId = `gpu-compat:${selectedGpu.name}`;
+  const launcherWarnBannerId = launcherSelfWarning
+    ? `launcher-warn:${launcherVersion}:${launcherSelfWarning}`
+    : null;
+  const activeBuildWarnBannerId =
+    activeBuild && isActiveBuildWarnedOrPrerelease
+      ? `build-warn:${activeBuild.id}:${activeBuildWarningText ?? "prerelease"}`
+      : null;
+
+  const renderPortWatchOrTopCard = () => {
+    if (!showTopAnnouncement) return null;
+    const remoteTop = remoteTopAdvisory;
+    const bannerColor: BannerColor = remoteTop
+      ? resolveBannerColor(remoteTop.color, remoteTop.severity, "purple")
+      : "purple";
+    const bannerSize: BannerSize = remoteTop
+      ? resolveBannerSize(remoteTop.size, remoteTop.severity, "normal")
+      : "normal";
+    const isAlertVisual = bannerColor === "red" || bannerColor === "amber";
+
+    const heroBadge =
+      remoteTop?.badge?.trim() ||
+      (remoteTop
+        ? bannerColor === "red"
+          ? "MINIXS · CRITICAL ADVISORY"
+          : "MINIXS · ANNOUNCEMENT"
+        : "PORTWATCH LAB · HELP BENCHMARK MINIXS");
+    const heroHeadline = remoteTop
+      ? remoteTop.title?.trim() || remoteTop.message.trim()
+      : "MiniXS v2.0.0 is live! Help us climb the PortWatch leaderboard.";
+    const heroSubtitle = remoteTop
+      ? remoteTop.title?.trim()
+        ? remoteTop.message?.trim() || null
+        : null
+      : "Run a 1+ minute Lab Run and submit your results for MiniXS on PortWatch Lab so players can see real FPS, RAM & VRAM numbers on your GPU.";
+
+    const rawCtaUrl = remoteTop ? remoteTop.cta_url?.trim() || "" : PORTWATCH_LAB_URL;
+    const heroCtaUrl =
+      rawCtaUrl.startsWith("https://") || rawCtaUrl.startsWith("http://") ? rawCtaUrl : null;
+    const heroCtaLabel = remoteTop
+      ? remoteTop.cta_label?.trim() || (heroCtaUrl ? "Learn More" : null)
+      : "Open PortWatch Lab";
+
+    const heroSecondaryTab: NavTab | null = remoteTop
+      ? resolveNavTab(remoteTop.secondary_tab)
+      : "lab";
+    const heroSecondaryLabel = heroSecondaryTab
+      ? remoteTop?.secondary_label?.trim() || defaultSecondaryTabLabel(heroSecondaryTab)
+      : null;
+
+    const badgeIcon = isAlertVisual ? (
+      <AlertTriangle size={bannerSize === "hero" ? 14 : 13} strokeWidth={2.2} />
+    ) : remoteTop ? (
+      <Sparkles size={13} strokeWidth={2.1} />
+    ) : (
+      <FlaskConical size={13} strokeWidth={2.1} />
+    );
+
+    const actionsEl = (heroCtaUrl || heroSecondaryTab) && (
+      <div className="v2-hero-actions">
+        {heroCtaUrl && heroCtaLabel && (
+          <button
+            type="button"
+            className="btn btn-primary v2-hero-cta-primary"
+            onClick={() => onOpenExternalUrl(heroCtaUrl)}
+          >
+            <ExternalLink size={bannerSize === "compact" ? 12 : 14} strokeWidth={2} />
+            <span>{heroCtaLabel}</span>
+          </button>
+        )}
+        {heroSecondaryTab && heroSecondaryLabel && (
+          <button
+            type="button"
+            className="btn v2-hero-cta-secondary"
+            onClick={() => onNavigate(heroSecondaryTab)}
+          >
+            <FlaskConical size={bannerSize === "compact" ? 12 : 13} strokeWidth={1.9} />
+            <span>{heroSecondaryLabel}</span>
+          </button>
+        )}
+      </div>
+    );
+
+    return (
+      <section
+        className={`v2-hero-card banner-color-${bannerColor} banner-size-${bannerSize}`}
+        role={bannerColor === "red" ? "alert" : "region"}
+        aria-label={heroHeadline}
+      >
+        <button
+          type="button"
+          className="icon-btn v2-hero-dismiss"
+          onClick={() => onDismissBanner(topBannerId)}
+          title="Dismiss banner"
+          aria-label="Dismiss announcement banner"
+        >
+          <X size={bannerSize === "compact" ? 13 : 15} />
+        </button>
+        <div className="v2-hero-body">
+          {bannerSize === "compact" ? (
+            <>
+              <div className="v2-hero-compact-copy">
+                <span className="v2-hero-badge mono">
+                  {badgeIcon}
+                  <span>{heroBadge}</span>
+                </span>
+                <strong className="v2-hero-headline">{heroHeadline}</strong>
+                {heroSubtitle && <span className="v2-hero-subtitle">{heroSubtitle}</span>}
+              </div>
+              {actionsEl}
+            </>
+          ) : (
+            <>
+              <span className="v2-hero-badge mono">
+                {badgeIcon}
+                <span>{heroBadge}</span>
+              </span>
+              <h2
+                className="v2-hero-headline"
+                style={
+                  bannerSize === "hero" && isAlertVisual
+                    ? { display: "inline-flex", alignItems: "center", gap: 9 }
+                    : undefined
+                }
+              >
+                {bannerSize === "hero" && isAlertVisual && (
+                  <AlertTriangle
+                    size={22}
+                    strokeWidth={2.3}
+                    style={{
+                      color: bannerColor === "red" ? "#f87171" : "#fbbf24",
+                      flexShrink: 0,
+                    }}
+                  />
+                )}
+                <span>{heroHeadline}</span>
+              </h2>
+              {heroSubtitle && <p className="v2-hero-subtitle">{heroSubtitle}</p>}
+              {actionsEl}
+            </>
+          )}
+        </div>
+      </section>
+    );
+  };
+
+  const renderInlineGlobalAdvisoryCard = () => {
+    if (!showInlineAnnouncement || !inlineGlobalAdvisory || !inlineBannerId) {
+      return null;
+    }
+    const gb = inlineGlobalAdvisory;
+    const inlineColor = resolveBannerColor(gb.color, gb.severity, "blue");
+    const inlineSize = resolveBannerSize(gb.size, gb.severity, "normal");
+    const rawUrl = gb.cta_url?.trim() || "";
+    const ctaUrl = rawUrl.startsWith("https://") || rawUrl.startsWith("http://") ? rawUrl : null;
+    const ctaLabel = gb.cta_label?.trim() || (ctaUrl ? "Learn More" : null);
+    const secTab = resolveNavTab(gb.secondary_tab);
+    const secLabel = secTab ? gb.secondary_label?.trim() || defaultSecondaryTabLabel(secTab) : null;
+
+    return (
+      <section
+        className={`v2-hero-card banner-color-${inlineColor} banner-size-${inlineSize}`}
+        role={inlineColor === "red" ? "alert" : "status"}
+      >
+        <button
+          type="button"
+          className="icon-btn v2-hero-dismiss"
+          onClick={() => onDismissBanner(inlineBannerId)}
+          title="Dismiss banner"
+          aria-label="Dismiss notification banner"
+        >
+          <X size={inlineSize === "compact" ? 13 : 15} />
+        </button>
+        <div className="v2-hero-body">
+          {inlineSize === "compact" ? (
+            <>
+              <div className="v2-hero-compact-copy">
+                {gb.badge?.trim() && <span className="v2-hero-badge mono">{gb.badge.trim()}</span>}
+                {gb.title?.trim() && <strong className="v2-hero-headline">{gb.title.trim()}</strong>}
+                <span className="v2-hero-subtitle">{gb.message}</span>
+              </div>
+              {(ctaUrl || secTab) && (
+                <div className="v2-hero-actions">
+                  {ctaUrl && ctaLabel && (
+                    <button
+                      type="button"
+                      className="btn btn-primary v2-hero-cta-primary"
+                      onClick={() => onOpenExternalUrl(ctaUrl)}
+                    >
+                      <ExternalLink size={12} strokeWidth={2} />
+                      <span>{ctaLabel}</span>
+                    </button>
+                  )}
+                  {secTab && secLabel && (
+                    <button
+                      type="button"
+                      className="btn v2-hero-cta-secondary"
+                      onClick={() => onNavigate(secTab)}
+                    >
+                      <span>{secLabel}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {gb.badge?.trim() && (
+                <span className="v2-hero-badge mono">
+                  {(inlineColor === "red" || inlineColor === "amber") && (
+                    <AlertTriangle size={13} strokeWidth={2.2} />
+                  )}
+                  <span>{gb.badge.trim()}</span>
+                </span>
+              )}
+              {gb.title?.trim() && (
+                <h3
+                  className="v2-hero-headline"
+                  style={
+                    inlineSize === "hero" && (inlineColor === "red" || inlineColor === "amber")
+                      ? { display: "inline-flex", alignItems: "center", gap: 8 }
+                      : undefined
+                  }
+                >
+                  {inlineSize === "hero" && (inlineColor === "red" || inlineColor === "amber") && (
+                    <AlertTriangle
+                      size={20}
+                      strokeWidth={2.3}
+                      style={{
+                        color: inlineColor === "red" ? "#f87171" : "#fbbf24",
+                        flexShrink: 0,
+                      }}
+                    />
+                  )}
+                  <span>{gb.title.trim()}</span>
+                </h3>
+              )}
+              <p className="v2-hero-subtitle">{gb.message}</p>
+              {(ctaUrl || secTab) && (
+                <div className="v2-hero-actions">
+                  {ctaUrl && ctaLabel && (
+                    <button
+                      type="button"
+                      className="btn btn-primary v2-hero-cta-primary"
+                      onClick={() => onOpenExternalUrl(ctaUrl)}
+                    >
+                      <ExternalLink size={14} strokeWidth={2} />
+                      <span>{ctaLabel}</span>
+                    </button>
+                  )}
+                  {secTab && secLabel && (
+                    <button
+                      type="button"
+                      className="btn v2-hero-cta-secondary"
+                      onClick={() => onNavigate(secTab)}
+                    >
+                      <span>{secLabel}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </section>
+    );
+  };
+
+  const hasStackedAnnouncements =
+    (!isEmergencyTopAdvisory && showTopAnnouncement) || showInlineAnnouncement;
+
   return (
     <>
-      {gpuLacksMeshShaders && (
+      {gpuLacksMeshShaders && !isBannerDismissed(gpuCompatBannerId) && (
         <div className="gpu-compat-wrap">
           <section
             className="gpu-compat-banner"
@@ -526,7 +889,7 @@ export function PlayView({
                     GPU WARNING · FEATURE LEVEL 12_2 REQUIRED
                   </span>
                   <strong className="gpu-compat-title">
-                    {hardware.gpu.name} does not support DirectX 12 Mesh Shaders
+                    {selectedGpu.name} does not support DirectX 12 Mesh Shaders
                   </strong>
                 </div>
                 <p className="gpu-compat-desc">
@@ -543,15 +906,26 @@ export function PlayView({
                   )}
                 </p>
               </div>
-              {compatibleAltGpu && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                {compatibleAltGpu && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onNavigate("settings")}
+                  >
+                    Switch GPU
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="btn"
-                  onClick={() => onNavigate("settings")}
+                  className="icon-btn"
+                  onClick={() => onDismissBanner(gpuCompatBannerId)}
+                  title="Dismiss warning"
+                  aria-label="Dismiss GPU compatibility warning"
                 >
-                  Switch GPU
+                  <X size={14} />
                 </button>
-              )}
+              </div>
             </div>
           </section>
         </div>
@@ -564,19 +938,8 @@ export function PlayView({
             aria-label="Updates available"
             style={{ display: "flex", flexDirection: "column", gap: 12 }}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span
-                className="mono"
-                style={{
-                  fontSize: 10.5,
-                  fontWeight: 700,
-                  letterSpacing: "0.06em",
-                  textTransform: "uppercase",
-                  color: "var(--accent)",
-                }}
-              >
-                Updates Available
-              </span>
+            <div className="update-banner-eyebrow-row">
+              <span className="update-banner-eyebrow mono">Updates Available</span>
             </div>
 
             {miniViUpdateRelease && activeBuild && (
@@ -664,7 +1027,7 @@ export function PlayView({
             )}
 
             {miniViUpdateRelease && activeBuild && launcherUpdate?.update_available && (
-              <div style={{ height: 1, background: "var(--border)" }} />
+              <div className="update-banner-divider" />
             )}
 
             {launcherUpdate?.update_available && (
@@ -810,7 +1173,7 @@ export function PlayView({
         </div>
       )}
 
-      {lowCommitWarning && !dismissedCommitWarn && (
+      {lowCommitWarning && !isBannerDismissed("builtin:windows-commit-warn") && (
         <div className="commit-warn-wrap">
           <section className="commit-warn-banner" role="status" aria-label="Windows virtual memory warning">
             <AlertTriangle size={15} strokeWidth={1.85} className="commit-warn-icon" />
@@ -828,7 +1191,7 @@ export function PlayView({
             <button
               type="button"
               className="icon-btn"
-              onClick={() => setDismissedCommitWarn(true)}
+              onClick={() => onDismissBanner("builtin:windows-commit-warn")}
               title="Dismiss warning"
               aria-label="Dismiss virtual memory warning"
             >
@@ -838,149 +1201,10 @@ export function PlayView({
         </div>
       )}
 
-      {/* Top Hero Banner — remotely overridable via advisories.json (`placement: "top"`, `size`, `color`) */}
-      {!dismissedV2Notice && (() => {
-        const remoteTop =
-          advisories?.global_banner?.placement === "top" &&
-          (advisories.global_banner.title?.trim() || advisories.global_banner.message?.trim())
-            ? advisories.global_banner
-            : null;
-
-        const bannerColor: BannerColor = remoteTop
-          ? resolveBannerColor(remoteTop.color, remoteTop.severity, "purple")
-          : "purple";
-        const bannerSize: BannerSize = remoteTop
-          ? resolveBannerSize(remoteTop.size, remoteTop.severity, "normal")
-          : "normal";
-        const isAlertVisual = bannerColor === "red" || bannerColor === "amber";
-
-        const heroBadge =
-          remoteTop?.badge?.trim() ||
-          (remoteTop
-            ? bannerColor === "red"
-              ? "MINIXS · CRITICAL ADVISORY"
-              : "MINIXS · ANNOUNCEMENT"
-            : "PORTWATCH LAB · HELP BENCHMARK MINIXS");
-        const heroHeadline = remoteTop
-          ? remoteTop.title?.trim() || remoteTop.message.trim()
-          : "MiniXS v2.0.0 is live! Help us climb the PortWatch leaderboard.";
-        const heroSubtitle = remoteTop
-          ? remoteTop.title?.trim()
-            ? remoteTop.message?.trim() || null
-            : null
-          : "Run a 1+ minute Lab Run and submit your results for MiniXS on PortWatch Lab so players can see real FPS, RAM & VRAM numbers on your GPU.";
-
-        const rawCtaUrl = remoteTop ? remoteTop.cta_url?.trim() || "" : PORTWATCH_LAB_URL;
-        const heroCtaUrl =
-          rawCtaUrl.startsWith("https://") || rawCtaUrl.startsWith("http://") ? rawCtaUrl : null;
-        const heroCtaLabel = remoteTop
-          ? remoteTop.cta_label?.trim() || (heroCtaUrl ? "Learn More" : null)
-          : "Open PortWatch Lab";
-
-        const heroSecondaryTab: NavTab | null = remoteTop
-          ? resolveNavTab(remoteTop.secondary_tab)
-          : "lab";
-        const heroSecondaryLabel = heroSecondaryTab
-          ? (remoteTop?.secondary_label?.trim() || defaultSecondaryTabLabel(heroSecondaryTab))
-          : null;
-
-        const badgeIcon = isAlertVisual ? (
-          <AlertTriangle size={bannerSize === "hero" ? 14 : 13} strokeWidth={2.2} />
-        ) : remoteTop ? (
-          <Sparkles size={13} strokeWidth={2.1} />
-        ) : (
-          <FlaskConical size={13} strokeWidth={2.1} />
-        );
-
-        const actionsEl = (heroCtaUrl || heroSecondaryTab) && (
-          <div className="v2-hero-actions">
-            {heroCtaUrl && heroCtaLabel && (
-              <button
-                type="button"
-                className="btn btn-primary v2-hero-cta-primary"
-                onClick={() => onOpenExternalUrl(heroCtaUrl)}
-              >
-                <ExternalLink size={bannerSize === "compact" ? 12 : 14} strokeWidth={2} />
-                <span>{heroCtaLabel}</span>
-              </button>
-            )}
-            {heroSecondaryTab && heroSecondaryLabel && (
-              <button
-                type="button"
-                className="btn v2-hero-cta-secondary"
-                onClick={() => onNavigate(heroSecondaryTab)}
-              >
-                <FlaskConical size={bannerSize === "compact" ? 12 : 13} strokeWidth={1.9} />
-                <span>{heroSecondaryLabel}</span>
-              </button>
-            )}
-          </div>
-        );
-
-        return (
-          <div className="v2-dev-notice-wrap">
-            <section
-              className={`v2-hero-card banner-color-${bannerColor} banner-size-${bannerSize}`}
-              role={bannerColor === "red" ? "alert" : "region"}
-              aria-label={heroHeadline}
-            >
-              <button
-                type="button"
-                className="icon-btn v2-hero-dismiss"
-                onClick={() => setDismissedV2Notice(true)}
-                title="Dismiss banner"
-                aria-label="Dismiss top hero banner"
-              >
-                <X size={bannerSize === "compact" ? 13 : 15} />
-              </button>
-              <div className="v2-hero-body">
-                {bannerSize === "compact" ? (
-                  <>
-                    <div className="v2-hero-compact-copy">
-                      <span className="v2-hero-badge mono">
-                        {badgeIcon}
-                        <span>{heroBadge}</span>
-                      </span>
-                      <strong className="v2-hero-headline">{heroHeadline}</strong>
-                      {heroSubtitle && <span className="v2-hero-subtitle">{heroSubtitle}</span>}
-                    </div>
-                    {actionsEl}
-                  </>
-                ) : (
-                  <>
-                    <span className="v2-hero-badge mono">
-                      {badgeIcon}
-                      <span>{heroBadge}</span>
-                    </span>
-                    <h2
-                      className="v2-hero-headline"
-                      style={
-                        bannerSize === "hero" && isAlertVisual
-                          ? { display: "inline-flex", alignItems: "center", gap: 9 }
-                          : undefined
-                      }
-                    >
-                      {bannerSize === "hero" && isAlertVisual && (
-                        <AlertTriangle
-                          size={22}
-                          strokeWidth={2.3}
-                          style={{
-                            color: bannerColor === "red" ? "#f87171" : "#fbbf24",
-                            flexShrink: 0,
-                          }}
-                        />
-                      )}
-                      <span>{heroHeadline}</span>
-                    </h2>
-                    {heroSubtitle && <p className="v2-hero-subtitle">{heroSubtitle}</p>}
-                    {actionsEl}
-                  </>
-                )}
-              </div>
-            </section>
-          </div>
-        );
-      })()}
+      {/* Only emergency red/amber remote top advisories appear above the Play hero */}
+      {isEmergencyTopAdvisory && showTopAnnouncement && (
+        <div className="v2-dev-notice-wrap">{renderPortWatchOrTopCard()}</div>
+      )}
 
       {/* Editorial Full-Bleed Launcher Cover */}
       <section className="play-cover">
@@ -1002,47 +1226,33 @@ export function PlayView({
           />
         </svg>
 
-        <div className="cover-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <span className="cover-tag">
-              <span className={`dot ${st.dot}`} />
-              <span>{st.label}</span>
+        {suppressPrereleaseWarning &&
+          isActiveTestPrerelease &&
+          !isBannerDismissed("builtin:tester-pill") && (
+          <div className="cover-top">
+            <span className="lab-badge accent" style={{ gap: 5 }}>
+              <span>Tester Preview Build</span>
+              <button
+                type="button"
+                onClick={() => onDismissBanner("builtin:tester-pill")}
+                title="Dismiss pill"
+                aria-label="Dismiss Tester Preview Build pill"
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "inherit",
+                  padding: 0,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  opacity: 0.8,
+                }}
+              >
+                <X size={10} />
+              </button>
             </span>
-            {suppressPrereleaseWarning && isActiveTestPrerelease && !dismissedTesterPill && (
-              <span className="lab-badge accent" style={{ gap: 5 }}>
-                <span>Tester Preview Build</span>
-                <button
-                  type="button"
-                  onClick={() => setDismissedTesterPill(true)}
-                  title="Dismiss pill"
-                  aria-label="Dismiss Tester Preview Build pill"
-                  style={{
-                    background: "none",
-                    border: "none",
-                    color: "inherit",
-                    padding: 0,
-                    cursor: "pointer",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    opacity: 0.8,
-                  }}
-                >
-                  <X size={10} />
-                </button>
-              </span>
-            )}
           </div>
-          <button
-            type="button"
-            className="whats-new-top-btn"
-            onClick={() => onOpenWhatsNew()}
-            title="Plain-English highlights for the Launcher and latest MiniXS build"
-          >
-            <Sparkles size={12} strokeWidth={1.75} />
-            <span>What&apos;s New</span>
-            {hasUnreadWhatsNew && <span className="whats-new-dot" aria-label="Unread updates" />}
-          </button>
-        </div>
+        )}
 
         <div className="cover-hero">
           <div>
@@ -1072,6 +1282,44 @@ export function PlayView({
 
       {/* Docked Launch Bar */}
       <section className="launch-dock">
+        {showStatusPill && (
+          <div className="launch-status-row" role="status">
+            <span className="launch-status-prefix">Status:</span>
+            <div
+              className={`launch-status-pill ${
+                isErrorStatus ? "is-err" : st.dot ? `is-${st.dot}` : "is-ok"
+              }`}
+            >
+              {isErrorStatus ? (
+                <button
+                  type="button"
+                  className="launch-status-main clickable"
+                  onClick={() => onNavigate("logs")}
+                  title="Click to inspect Console & Logs and MiniXS Doctor summary"
+                >
+                  <span className={`dot ${st.dot}`} />
+                  <span>{st.label}</span>
+                  <span className="launch-status-link-hint">Open Logs &rarr;</span>
+                </button>
+              ) : (
+                <span className="launch-status-main">
+                  <span className={`dot ${st.dot}`} />
+                  <span>{st.label}</span>
+                </span>
+              )}
+              <button
+                type="button"
+                className="launch-status-dismiss"
+                onClick={() => setDismissedStatusKey(statusKey)}
+                title="Dismiss status"
+                aria-label="Dismiss status notification"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="launch-dock-controls">
           {isBusy ? (
             <>
@@ -1081,6 +1329,8 @@ export function PlayView({
               </button>
               {processStatus.phase === "running" && (
                 <>
+                  {isWindows && (
+                  <>
                   <button
                     type="button"
                     className="btn"
@@ -1119,6 +1369,8 @@ export function PlayView({
                         {togglingPresentMon ? "Starting..." : "Start PresentMon (F9)"}
                       </span>
                     </button>
+                  )}
+                  </>
                   )}
                 </>
               )}
@@ -1161,42 +1413,54 @@ export function PlayView({
             </button>
           )}
 
-          <select
-            aria-label="Active build"
-            className="select mono"
-            style={{ minWidth: 190 }}
-            value={config.active_build_id ?? ""}
-            onChange={(e) => {
-              if (e.target.value === "__download_another__") {
-                setPaneMode("releases");
-                setVersionPickerOpen(true);
-                window.requestAnimationFrame(() => {
-                  releasesPaneRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-                });
-                return;
+          <div className="build-version-group">
+            <select
+              aria-label="Active build"
+              className="select mono build-version-select"
+              value={config.active_build_id ?? ""}
+              onChange={(e) => {
+                if (e.target.value === "__download_another__") {
+                  setPaneMode("releases");
+                  setVersionPickerOpen(true);
+                  window.requestAnimationFrame(() => {
+                    releasesPaneRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  });
+                  return;
+                }
+                if (e.target.value) {
+                  onSelectBuild(e.target.value);
+                }
+              }}
+              disabled={isBusy}
+              title={
+                isBusy
+                  ? "Stop the running game or task before switching MiniXS builds"
+                  : "Switch installed MiniXS build or choose '+ Download another build...'"
               }
-              if (e.target.value) {
-                onSelectBuild(e.target.value);
-              }
-            }}
-            disabled={isBusy}
-            title={
-              isBusy
-                ? "Stop the running game or task before switching MiniXS builds"
-                : "Switch installed MiniXS build or choose '+ Download another build...'"
-            }
-          >
-            {config.builds.length === 0 ? (
-              <option value="">No build selected</option>
-            ) : (
-              config.builds.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.source === "github" ? b.version : b.name}
-                </option>
-              ))
-            )}
-            <option value="__download_another__">+ Download another build...</option>
-          </select>
+            >
+              {config.builds.length === 0 ? (
+                <option value="">No build selected</option>
+              ) : (
+                config.builds.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.source === "github" ? b.version : b.name}
+                  </option>
+                ))
+              )}
+              <option value="__download_another__">+ Download another build...</option>
+            </select>
+            <span className="build-version-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="build-whats-new-btn"
+              onClick={() => onOpenWhatsNew()}
+              title="Plain-English highlights for the Launcher and latest MiniXS build"
+            >
+              <Sparkles size={12} strokeWidth={1.75} />
+              <span>What&apos;s New</span>
+              {hasUnreadWhatsNew && <span className="whats-new-dot" aria-label="Unread updates" />}
+            </button>
+          </div>
 
           <select
             aria-label="Launch profile"
@@ -1224,7 +1488,7 @@ export function PlayView({
               }
               onClick={onAutoTuneForPc}
               disabled={isBusy || autoTuning}
-              title={`Automatically tune resolution, RT, DXGI Auto Stream Budget, and Frame Generation backend for ${hardware.gpu.name} (${hardware.gpu.vram_gb_label} / ${hardware.system_ram_gb_label} RAM)`}
+              title={`Automatically tune resolution, RT, DXGI Auto Stream Budget, and Frame Generation backend for ${selectedGpu.name} (${selectedGpu.vram_gb_label} / ${hardware.system_ram_gb_label} RAM)`}
             >
               <Sparkles size={13} />
               <span>{autoTuning ? "Tuning..." : "Auto-Tune for My PC"}</span>
@@ -1241,6 +1505,61 @@ export function PlayView({
             <FolderOpen size={13} />
             <span>Local Exe</span>
           </button>
+        </div>
+
+        <MemoryBudgetBar
+          settings={config.launch_settings}
+          hardware={hardware}
+          isWindows={isWindows}
+          variant="compact"
+        />
+
+        <div className="playability-action-bar" role="region" aria-label="GPU Playability Results">
+          <div className="playability-action-meta">
+            <Activity size={13} strokeWidth={1.85} className="playability-action-icon" />
+            <span className="playability-action-label">Playability</span>
+            {playabilityAction.mode === "matched" ? (
+              <span className="playability-action-summary mono">
+                {playabilityAction.matched.avg_fps > 0
+                  ? `${playabilityAction.matched.avg_fps.toFixed(1)} FPS avg`
+                  : null}
+                {playabilityAction.matched.avg_fps > 0 && playabilityAction.matched.grade
+                  ? " · "
+                  : null}
+                {playabilityAction.matched.grade || null}
+              </span>
+            ) : (
+              <span className="playability-action-summary">
+                Real community FPS &amp; stability reports by GPU
+              </span>
+            )}
+          </div>
+          <div className="playability-action-buttons">
+            <button
+              type="button"
+              className="btn btn-primary playability-action-btn"
+              onClick={() => onOpenExternalUrl(playabilityAction.primaryUrl)}
+              title={
+                playabilityAction.mode === "matched"
+                  ? `View community MiniXS benchmarks for ${playabilityAction.matched.gpu}`
+                  : "Browse community MiniXS benchmarks for all GPUs"
+              }
+            >
+              <ExternalLink size={12} strokeWidth={2} />
+              <span>{playabilityAction.primaryLabel}</span>
+            </button>
+            {playabilityAction.mode === "matched" && (
+              <button
+                type="button"
+                className="btn playability-action-btn"
+                onClick={() => onOpenExternalUrl(playabilityAction.secondaryUrl)}
+                title="Browse community MiniXS benchmarks across all GPUs"
+              >
+                <ExternalLink size={12} strokeWidth={1.85} />
+                <span>{playabilityAction.secondaryLabel}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -1266,16 +1585,123 @@ export function PlayView({
               Finish Setup
             </button>
           )}
-          {processStatus.phase === "exited_with_error" && (
+          {isErrorStatus && !showStatusPill && (
             <button type="button" className="btn" onClick={() => onNavigate("logs")}>
               Inspect Crash Log
+            </button>
+          )}
+          {!remoteTopAdvisory && !showTopAnnouncement && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ marginLeft: "auto", height: 24, padding: "0 8px", fontSize: 11.5 }}
+              onClick={() => onNavigate("lab")}
+              title="Open PortWatch Lab benchmarking runs"
+            >
+              <FlaskConical size={12} strokeWidth={1.85} />
+              <span>PortWatch Lab</span>
             </button>
           )}
         </div>
       </section>
 
+      {preloadProgress?.active && (
+        <div style={{ padding: "12px 24px 0" }}>
+          <PreloadProgressBar
+            progress={preloadProgress}
+            onStop={onStopProcess}
+            onSkip={onSkipWarmup}
+          />
+        </div>
+      )}
+
+      {showLiveShaderWait && (
+        <div style={{ padding: "12px 24px 0" }}>
+          <div className="preload-banner">
+            <div className="preload-banner-top">
+              <div className="preload-banner-title">
+                <span className="dot busy" />
+                <span>Compiling Shaders &amp; Pipelines</span>
+              </div>
+              <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                Active session
+              </span>
+            </div>
+            <div className="preload-track" role="progressbar" aria-label="Shader compilation in progress">
+              <div className="preload-fill indeterminate" />
+            </div>
+            <ShaderCompileWaitNotice />
+          </div>
+        </div>
+      )}
+
+      {!isBusy && lastCrashDoctor && (
+        <div style={{ padding: "12px 24px 0" }}>
+          <section className="play-doctor-banner" role="alert" aria-label="MiniXS Doctor crash summary">
+            <div className="play-doctor-main">
+              <div className="play-doctor-head">
+                <Stethoscope size={16} strokeWidth={2} className="play-doctor-icon" />
+                <span className="play-doctor-code mono">{lastCrashDoctor.primary_code}</span>
+                <strong className="play-doctor-title">{lastCrashDoctor.title}</strong>
+              </div>
+              <p className="play-doctor-summary">{lastCrashDoctor.summary}</p>
+            </div>
+            <div className="play-doctor-actions">
+              {onOpenDoctorReport && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ height: 28, padding: "0 11px", fontSize: 12 }}
+                  onClick={() => onOpenDoctorReport(lastCrashDoctor)}
+                >
+                  <Stethoscope size={13} />
+                  <span>View Fix Steps</span>
+                </button>
+              )}
+              {onCopyDoctorReport && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                  onClick={async () => {
+                    await onCopyDoctorReport(lastCrashDoctor);
+                    setCopiedDoctorCrash(true);
+                    window.setTimeout(() => setCopiedDoctorCrash(false), 1800);
+                  }}
+                >
+                  {copiedDoctorCrash ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copiedDoctorCrash ? "Copied!" : "Copy Report"}</span>
+                </button>
+              )}
+              {onExportReportZip && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                  onClick={onExportReportZip}
+                >
+                  <FileArchive size={13} />
+                  <span>Export Sanitized Zip</span>
+                </button>
+              )}
+              {onDismissLastCrashDoctor && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={onDismissLastCrashDoctor}
+                  title="Dismiss crash summary"
+                  aria-label="Dismiss crash summary"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
       {/* 1-Click NVIDIA Shader Heap Fix (MiniXS.exe) Prompt — prevents 0x887A0005 crashes */}
-      {!isBusy && activeBuild && nvShaderHeapWarning && !dismissedNvHeapBanner && (
+      {!isBusy && activeBuild && nvShaderHeapWarning && !isBannerDismissed("builtin:nv-heap-banner") && (
         <div style={{ padding: "10px 24px 0" }}>
           <div
             className="notice-strip warn"
@@ -1310,7 +1736,7 @@ export function PlayView({
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => setDismissedNvHeapBanner(true)}
+                onClick={() => onDismissBanner("builtin:nv-heap-banner")}
                 title="Dismiss"
                 aria-label="Dismiss NVIDIA Shader Heap Fix prompt"
               >
@@ -1345,7 +1771,7 @@ export function PlayView({
                     <strong style={{ color: "var(--text-primary)" }}>
                       8 GB VRAM / 16 GB RAM Safe Profile active
                     </strong>{" "}
-                    (Series S &middot; {hardware.gpu.supports_dlss ? "DLSS Quality" : "FSR Quality"} &middot; RT Off &middot;{" "}
+                    (Series S &middot; {selectedGpu.supports_dlss ? "DLSS Quality" : "FSR Quality"} &middot; RT Off &middot;{" "}
                     {config.launch_settings.stream_budget_mb ? (
                       <span className="mono">
                         --stream-budget {config.launch_settings.stream_budget_mb}
@@ -1354,7 +1780,7 @@ export function PlayView({
                       <span>Auto Stream Budget (DXGI Smart Memory)</span>
                     )}
                     ).
-                    {hardware.gpu.vendor === "nvidia" && !isSafeNv1024Applied && (
+                    {isWindows && selectedGpu.vendor === "nvidia" && !isSafeNv1024Applied && (
                       <>
                         {" "}
                         Recommended on 16 GB RAM NVIDIA rigs: apply{" "}
@@ -1363,7 +1789,7 @@ export function PlayView({
                     )}
                   </span>
                 </div>
-                {hardware.gpu.vendor === "nvidia" && activeBuild && (
+                {isWindows && selectedGpu.vendor === "nvidia" && activeBuild && (
                   isSafeNv1024Applied ? (
                     <span className="lab-badge ok" style={{ flexShrink: 0 }}>
                       &#x2713; 1024 MB heap applied
@@ -1386,12 +1812,12 @@ export function PlayView({
         })()}
 
       {!isBusy &&
-        hardware.gpu.vram_tier === "low8_gb" &&
+        selectedGpu.vram_tier === "low8_gb" &&
         hardware.system_ram_mb > 0 &&
         hardware.system_ram_mb <= 18432 &&
         config.active_profile_id !== "safe-8gb-16gb" &&
         config.profiles.some((p) => p.id === "safe-8gb-16gb") &&
-        !dismissedSafeProfileTip && (
+        !isBannerDismissed("builtin:safe-profile-tip") && (
           <div style={{ padding: "10px 24px 0" }}>
             <div
               className="notice-strip"
@@ -1402,10 +1828,10 @@ export function PlayView({
                 <Sparkles size={15} strokeWidth={1.9} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }} />
                 <span style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}>
                   <strong style={{ color: "var(--text-primary)" }}>
-                    8 GB VRAM + 16 GB RAM rig detected ({hardware.gpu.vram_gb_label} / {hardware.system_ram_gb_label}):
+                    8 GB VRAM + 16 GB RAM rig detected ({selectedGpu.vram_gb_label} / {hardware.system_ram_gb_label}):
                   </strong>{" "}
                   Switch in 1 click to the <strong>8 GB VRAM / 16 GB RAM Safe</strong> profile
-                  (Series S, {hardware.gpu.supports_dlss ? "DLSS" : "FSR"} Quality,{" "}
+                  (Series S, {selectedGpu.supports_dlss ? "DLSS" : "FSR"} Quality,{" "}
                   Auto Stream Budget (DXGI Smart Memory)) for rock-solid memory headroom.
                 </span>
               </div>
@@ -1421,7 +1847,7 @@ export function PlayView({
                 <button
                   type="button"
                   className="icon-btn"
-                  onClick={() => setDismissedSafeProfileTip(true)}
+                  onClick={() => onDismissBanner("builtin:safe-profile-tip")}
                   title="Dismiss"
                   aria-label="Dismiss 8 GB VRAM / 16 GB RAM safe profile suggestion"
                 >
@@ -1502,7 +1928,7 @@ export function PlayView({
           config.active_profile_id === "portwatch-lab-rt") &&
         presentMonStatus &&
         !presentMonStatus.etw_ready &&
-        !dismissedEtwBanner && (
+        !isBannerDismissed("builtin:etw-presentmon-tip") && (
           <div style={{ padding: "10px 24px 0" }}>
             <div
               className="notice-strip warn"
@@ -1528,10 +1954,9 @@ export function PlayView({
                   <strong style={{ color: "var(--text-primary)" }}>
                     Lab Run selected — Silent PresentMon capture isn&apos;t enabled yet.
                   </strong>{" "}
-                  Click once to add your Windows user to{" "}
-                  <span className="mono">Performance Log Users</span> (no Admin needed on future
-                  runs), or press <span className="mono">F9</span> once loaded in-world to record
-                  &ge; 300 frames / 1+ min.
+                  One-time setup: adds your Windows user to{" "}
+                  <span className="mono">Performance Log Users</span> so Lab Runs record frametimes
+                  silently without future Admin prompts.
                 </span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -1546,7 +1971,7 @@ export function PlayView({
                 <button
                   type="button"
                   className="icon-btn"
-                  onClick={() => setDismissedEtwBanner(true)}
+                  onClick={() => onDismissBanner("builtin:etw-presentmon-tip")}
                   title="Dismiss"
                   aria-label="Dismiss silent PresentMon capture prompt"
                 >
@@ -1557,7 +1982,7 @@ export function PlayView({
           </div>
         )}
 
-      {processStatus.phase === "running" && (
+      {isWindows && processStatus.phase === "running" && (
         <div className="pm-live-strip" role="status">
           {presentMonRecording.active ? (
             <>
@@ -1572,10 +1997,10 @@ export function PlayView({
             <>
               <Activity size={14} strokeWidth={1.75} style={{ color: "var(--accent)", flexShrink: 0 }} />
               <span>
-                Wait until you&apos;re loaded into the game world, then press{" "}
-                <strong className="mono">F9</strong> (or click <strong>Start PresentMon</strong>) to
-                record a clean 60s+ PresentMon CSV. Press <strong className="mono">F9</strong> again
-                or close the game to finish.
+                <strong>Load into the world, then press{" "}
+                <span className="mono">F9</span> to start recording</strong>{" "}
+                (or click <strong>Start PresentMon</strong> above). Play 60s+ for a clean PresentMon
+                CSV, then press <strong className="mono">F9</strong> again or close the game to finish.
               </span>
             </>
           )}
@@ -1591,9 +2016,10 @@ export function PlayView({
             <div className="cold-warmup-head">
               <div className="cold-warmup-title-row">
                 <Info size={16} strokeWidth={2} className="cold-warmup-icon" />
-                <strong className="cold-warmup-title">
-                  New build installed &mdash; shaders compile in the background for the first
-                  2&ndash;3 minutes (brief hitches are normal).
+                <strong className="cold-warmup-title" style={{ fontSize: 13.5 }}>
+                  New build or cleared cache &mdash; first-launch shader compilation can take{" "}
+                  <span className="shader-wait-accent">5&ndash;30 minutes</span> (brief hitches are
+                  normal until it finishes).
                 </strong>
                 <span className="cold-warmup-ver mono">{activeBuildVersion}</span>
               </div>
@@ -1643,119 +2069,17 @@ export function PlayView({
         </div>
       )}
 
-      {advisories?.global_banner?.message && advisories.global_banner.placement !== "top" && (() => {
-        const gb = advisories.global_banner;
-        const inlineColor = resolveBannerColor(gb.color, gb.severity, "blue");
-        const inlineSize = resolveBannerSize(gb.size, gb.severity, "normal");
-        const rawUrl = gb.cta_url?.trim() || "";
-        const ctaUrl = rawUrl.startsWith("https://") || rawUrl.startsWith("http://") ? rawUrl : null;
-        const ctaLabel = gb.cta_label?.trim() || (ctaUrl ? "Learn More" : null);
-        const secTab = resolveNavTab(gb.secondary_tab);
-        const secLabel = secTab ? (gb.secondary_label?.trim() || defaultSecondaryTabLabel(secTab)) : null;
+      {/* Unified Community & Announcement Cards Stack (below Play hero & launch controls) */}
+      {hasStackedAnnouncements && (
+        <div className={`play-announcements-stack${isGameRunning ? " is-running-dimmed" : ""}`}>
+          {!isEmergencyTopAdvisory && renderPortWatchOrTopCard()}
+          {renderInlineGlobalAdvisoryCard()}
+        </div>
+      )}
 
-        return (
-          <div style={{ padding: "10px 24px 0" }}>
-            <section
-              className={`v2-hero-card banner-color-${inlineColor} banner-size-${inlineSize}`}
-              role={inlineColor === "red" ? "alert" : "status"}
-            >
-              <div className="v2-hero-body" style={{ paddingRight: 0 }}>
-                {inlineSize === "compact" ? (
-                  <>
-                    <div className="v2-hero-compact-copy">
-                      {gb.badge?.trim() && <span className="v2-hero-badge mono">{gb.badge.trim()}</span>}
-                      {gb.title?.trim() && <strong className="v2-hero-headline">{gb.title.trim()}</strong>}
-                      <span className="v2-hero-subtitle">{gb.message}</span>
-                    </div>
-                    {(ctaUrl || secTab) && (
-                      <div className="v2-hero-actions">
-                        {ctaUrl && ctaLabel && (
-                          <button
-                            type="button"
-                            className="btn btn-primary v2-hero-cta-primary"
-                            onClick={() => onOpenExternalUrl(ctaUrl)}
-                          >
-                            <ExternalLink size={12} strokeWidth={2} />
-                            <span>{ctaLabel}</span>
-                          </button>
-                        )}
-                        {secTab && secLabel && (
-                          <button
-                            type="button"
-                            className="btn v2-hero-cta-secondary"
-                            onClick={() => onNavigate(secTab)}
-                          >
-                            <span>{secLabel}</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {gb.badge?.trim() && (
-                      <span className="v2-hero-badge mono">
-                        {(inlineColor === "red" || inlineColor === "amber") && (
-                          <AlertTriangle size={13} strokeWidth={2.2} />
-                        )}
-                        <span>{gb.badge.trim()}</span>
-                      </span>
-                    )}
-                    {gb.title?.trim() && (
-                      <h3
-                        className="v2-hero-headline"
-                        style={
-                          inlineSize === "hero" && (inlineColor === "red" || inlineColor === "amber")
-                            ? { display: "inline-flex", alignItems: "center", gap: 8 }
-                            : undefined
-                        }
-                      >
-                        {inlineSize === "hero" && (inlineColor === "red" || inlineColor === "amber") && (
-                          <AlertTriangle
-                            size={20}
-                            strokeWidth={2.3}
-                            style={{
-                              color: inlineColor === "red" ? "#f87171" : "#fbbf24",
-                              flexShrink: 0,
-                            }}
-                          />
-                        )}
-                        <span>{gb.title.trim()}</span>
-                      </h3>
-                    )}
-                    <p className="v2-hero-subtitle">{gb.message}</p>
-                    {(ctaUrl || secTab) && (
-                      <div className="v2-hero-actions">
-                        {ctaUrl && ctaLabel && (
-                          <button
-                            type="button"
-                            className="btn btn-primary v2-hero-cta-primary"
-                            onClick={() => onOpenExternalUrl(ctaUrl)}
-                          >
-                            <ExternalLink size={14} strokeWidth={2} />
-                            <span>{ctaLabel}</span>
-                          </button>
-                        )}
-                        {secTab && secLabel && (
-                          <button
-                            type="button"
-                            className="btn v2-hero-cta-secondary"
-                            onClick={() => onNavigate(secTab)}
-                          >
-                            <span>{secLabel}</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            </section>
-          </div>
-        );
-      })()}
-
-      {launcherSelfWarning && (
+      {launcherSelfWarning &&
+        launcherWarnBannerId &&
+        !isBannerDismissed(launcherWarnBannerId) && (
         <div style={{ padding: "10px 24px 0" }}>
           <div
             className="notice-strip err"
@@ -1767,36 +2091,50 @@ export function PlayView({
                 {launcherSelfWarning}
               </span>
             </div>
-            {launcherUpdate?.update_available && (
-              <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={
-                    launcherUpdateProgress != null ||
-                    (launcherUpdate.can_auto_update && isBusy)
-                  }
-                  onClick={onInstallSelfUpdate}
-                  title={
-                    launcherUpdate.can_auto_update && isBusy
-                      ? "Close the running game before updating the launcher (otherwise active session logs/telemetry won't be captured)."
-                      : undefined
-                  }
-                >
-                  Update to v{launcherUpdate.latest_version}
-                </button>
-                {launcherUpdate.can_auto_update && isBusy && (
-                  <span style={{ fontSize: 11, color: "var(--warn)" }}>
-                    Close the running game before updating the launcher.
-                  </span>
-                )}
-              </div>
-            )}
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {launcherUpdate?.update_available && (
+                <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={
+                      launcherUpdateProgress != null ||
+                      (launcherUpdate.can_auto_update && isBusy)
+                    }
+                    onClick={onInstallSelfUpdate}
+                    title={
+                      launcherUpdate.can_auto_update && isBusy
+                        ? "Close the running game before updating the launcher (otherwise active session logs/telemetry won't be captured)."
+                        : undefined
+                    }
+                  >
+                    Update to v{launcherUpdate.latest_version}
+                  </button>
+                  {launcherUpdate.can_auto_update && isBusy && (
+                    <span style={{ fontSize: 11, color: "var(--warn)" }}>
+                      Close the running game before updating the launcher.
+                    </span>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => onDismissBanner(launcherWarnBannerId)}
+                title="Dismiss advisory"
+                aria-label="Dismiss launcher advisory"
+              >
+                <X size={13} />
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {isActiveBuildWarnedOrPrerelease && activeBuild && (
+      {isActiveBuildWarnedOrPrerelease &&
+        activeBuild &&
+        activeBuildWarnBannerId &&
+        !isBannerDismissed(activeBuildWarnBannerId) && (
         <div style={{ padding: "10px 24px 0" }}>
           <div
             className={`notice-strip ${activeBuildWarningText ? "err" : "warn"}`}
@@ -1834,25 +2172,186 @@ export function PlayView({
                   Switch to Recommended ({recommendedRelease.tag_name})
                 </button>
               )}
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => onDismissBanner(activeBuildWarnBannerId)}
+                title="Dismiss warning"
+                aria-label="Dismiss build warning"
+              >
+                <X size={13} />
+              </button>
             </div>
           </div>
         </div>
       )}
 
-      {preloadProgress?.active && (
-        <div style={{ padding: "12px 24px 0" }}>
-          <PreloadProgressBar
-            progress={preloadProgress}
-            onStop={onStopProcess}
-            onSkip={onSkipWarmup}
-          />
-        </div>
-      )}
+      {/* Lower Workspace: Compact Setup | Saved Builds Strip Above Full-Width Updates & Builds */}
+      <div className={`play-lower${isGameRunning ? " is-running-dimmed" : ""}`}>
+        {/* Compact 2-Column Environment Strip: Setup (Left) | Saved Builds (Right) */}
+        <div className={`play-env-strip${config.builds.length === 0 ? " single" : ""}`}>
+          <section className="play-env-cell">
+            <div className="pane-head">
+              <h2 className="pane-title">Setup</h2>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {preflight.ready_to_play && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setPreflightExpanded((v) => !v)}
+                  >
+                    {preflightExpanded ? "Hide" : "Details"}
+                  </button>
+                )}
+                <button type="button" className="btn btn-ghost" onClick={() => onNavigate("setup")}>
+                  Manage
+                </button>
+              </div>
+            </div>
 
-      {/* Split Lower Workspace: Releases/Source (Left) + Preflight & Local Builds (Right) */}
-      <div className="play-split">
-        {/* Left Pane: Unified Updates (MiniXS Builds + Launcher Updater) & Source Builder */}
-        <section className="play-pane" ref={releasesPaneRef}>
+            {preflight.ready_to_play && !preflightExpanded ? (
+              <div className="preflight-compact-ok">
+                <span className="dot ok" />
+                <span>All required components ready</span>
+              </div>
+            ) : (
+              <div className="flat-list">
+                {(preflight.ready_to_play ? preflight.items : preflightIssues).map((item) => {
+                  const dot =
+                    item.status === "ok"
+                      ? "ok"
+                      : item.status === "missing" || item.status === "corrupt"
+                      ? "err"
+                      : item.status === "warning"
+                      ? "warn"
+                      : "";
+                  return (
+                    <div key={item.id} className="flat-row">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        <span className={`dot ${dot}`} />
+                        <span className="flat-row-title">{item.label}</span>
+                      </div>
+                      <span
+                        style={{
+                          fontSize: 12,
+                          color:
+                            item.status === "missing" || item.status === "corrupt"
+                              ? "var(--err)"
+                              : "var(--text-secondary)",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {item.status === "ok"
+                          ? "Ready"
+                          : item.status === "optional"
+                          ? "Optional"
+                          : item.status === "warning"
+                          ? "Recommended"
+                          : item.status === "corrupt"
+                          ? "Corrupt"
+                          : "Missing"}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {!preflight.title_dir_valid && (
+              <div className="play-missing-game-note">
+                <p>
+                  Select the root folder containing your Xbox/GDK game files (with{" "}
+                  <span className="mono">MicrosoftGame.config</span> and intact{" "}
+                  <span className="mono">data\</span> subfolder) &mdash; NOT{" "}
+                  <span className="mono">MiniXS.exe</span> or this launcher. MiniXS builds are
+                  downloaded and managed automatically on the Play screen.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ height: 26, padding: "0 10px", fontSize: 11.5 }}
+                  onClick={() => onNavigate("setup")}
+                >
+                  Select Game Folder
+                </button>
+              </div>
+            )}
+          </section>
+
+          {config.builds.length > 0 && (
+            <section className="play-env-cell">
+              <div className="pane-head">
+                <h2 className="pane-title">Saved Builds</h2>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setBuildsExpanded((v) => !v)}
+                >
+                  {buildsExpanded ? "Hide" : "Manage"}
+                </button>
+              </div>
+
+              {!buildsExpanded ? (
+                <div className="preflight-compact-ok">
+                  <span>
+                    {config.builds.length}{" "}
+                    {config.builds.length === 1 ? "build" : "builds"} on disk
+                  </span>
+                </div>
+              ) : (
+                <div className="flat-list">
+                  {config.builds.map((b) => {
+                    const isActive = b.id === config.active_build_id;
+                    const cleanTitle =
+                      b.source === "github" ? b.version : b.name || b.version;
+                    return (
+                      <div key={b.id} className="flat-row build-row">
+                        <div className="flat-row-main">
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span className="flat-row-title mono">{cleanTitle}</span>
+                            {isActive && <span className="muted-pill">Active</span>}
+                          </div>
+                          <span className="flat-row-sub mono">
+                            {b.sha256.slice(0, 8)}
+                            {b.source !== "github" ? ` · ${b.source}` : ""}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {!isActive && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => onSelectBuild(b.id)}
+                              disabled={isBusy}
+                            >
+                              Use
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => onRemoveBuild(b.id)}
+                            disabled={isBusy}
+                            title={
+                              b.source === "github"
+                                ? "Delete downloaded build from disk"
+                                : "Remove from list (keeps local file)"
+                            }
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+
+        {/* Full-Width Updates & Builds Pane */}
+        <section className="play-pane play-updates-pane" ref={releasesPaneRef}>
           <div className="pane-head">
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <h2 className="pane-title">Updates &amp; Builds</h2>
@@ -1871,6 +2370,7 @@ export function PlayView({
                     />
                   )}
                 </button>
+                {isWindows && (
                 <button
                   type="button"
                   className={paneMode === "source" ? "active" : ""}
@@ -1878,6 +2378,7 @@ export function PlayView({
                 >
                   Source
                 </button>
+                )}
               </div>
             </div>
 
@@ -2215,9 +2716,12 @@ export function PlayView({
                           No published v* releases yet on Androtim/MiniXS
                         </span>
                         <span className="flat-row-sub">
-                          Switch to Source to compile MiniXS.exe locally, or pick a local executable above.
+                          {isWindows
+                            ? "Switch to Source to compile MiniXS.exe locally, or pick a local executable above."
+                            : "Pick a local executable above."}
                         </span>
                       </div>
+                      {isWindows && (
                       <button
                         type="button"
                         className="btn"
@@ -2225,6 +2729,7 @@ export function PlayView({
                       >
                         Build Source
                       </button>
+                      )}
                     </div>
                   </div>
                 )
@@ -2330,168 +2835,6 @@ export function PlayView({
                 {latestCommit && <span>HEAD {latestCommit.short_sha}</span>}
               </div>
             </>
-          )}
-        </section>
-
-        {/* Right Pane: Compact Environment Summary (Setup & Saved Builds) */}
-        <section className="play-pane">
-          <div className="play-section-group">
-            <div className="pane-head">
-              <h2 className="pane-title">Setup</h2>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                {preflight.ready_to_play && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => setPreflightExpanded((v) => !v)}
-                  >
-                    {preflightExpanded ? "Hide" : "Details"}
-                  </button>
-                )}
-                <button type="button" className="btn btn-ghost" onClick={() => onNavigate("setup")}>
-                  Manage
-                </button>
-              </div>
-            </div>
-
-            {preflight.ready_to_play && !preflightExpanded ? (
-              <div className="preflight-compact-ok">
-                <span className="dot ok" />
-                <span>All required components ready</span>
-              </div>
-            ) : (
-              <div className="flat-list">
-                {(preflight.ready_to_play ? preflight.items : preflightIssues).map((item) => {
-                  const dot =
-                    item.status === "ok"
-                      ? "ok"
-                      : item.status === "missing" || item.status === "corrupt"
-                      ? "err"
-                      : item.status === "warning"
-                      ? "warn"
-                      : "";
-                  return (
-                    <div key={item.id} className="flat-row">
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                        <span className={`dot ${dot}`} />
-                        <span className="flat-row-title">{item.label}</span>
-                      </div>
-                      <span
-                        style={{
-                          fontSize: 12,
-                          color:
-                            item.status === "missing" || item.status === "corrupt"
-                              ? "var(--err)"
-                              : "var(--text-secondary)",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {item.status === "ok"
-                          ? "Ready"
-                          : item.status === "optional"
-                          ? "Optional"
-                          : item.status === "warning"
-                          ? "Recommended"
-                          : item.status === "corrupt"
-                          ? "Corrupt"
-                          : "Missing"}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {!preflight.title_dir_valid && (
-              <div className="play-missing-game-note">
-                <p>
-                  Select the root folder containing your Xbox/GDK game files (with{" "}
-                  <span className="mono">MicrosoftGame.config</span> and intact{" "}
-                  <span className="mono">data\</span> subfolder) &mdash; NOT{" "}
-                  <span className="mono">MiniXS.exe</span> or this launcher. MiniXS builds are
-                  downloaded and managed automatically on the Play screen.
-                </p>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ height: 26, padding: "0 10px", fontSize: 11.5 }}
-                  onClick={() => onNavigate("setup")}
-                >
-                  Select Game Folder
-                </button>
-              </div>
-            )}
-          </div>
-
-          {config.builds.length > 0 && (
-            <div className="play-section-group">
-              <div className="pane-head">
-                <h2 className="pane-title">Saved Builds</h2>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => setBuildsExpanded((v) => !v)}
-                >
-                  {buildsExpanded ? "Hide" : "Manage"}
-                </button>
-              </div>
-
-              {!buildsExpanded ? (
-                <div className="preflight-compact-ok">
-                  <span>
-                    {config.builds.length}{" "}
-                    {config.builds.length === 1 ? "build" : "builds"} on disk
-                  </span>
-                </div>
-              ) : (
-                <div className="flat-list">
-                  {config.builds.map((b) => {
-                    const isActive = b.id === config.active_build_id;
-                    const cleanTitle =
-                      b.source === "github" ? b.version : b.name || b.version;
-                    return (
-                      <div key={b.id} className="flat-row build-row">
-                        <div className="flat-row-main">
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <span className="flat-row-title mono">{cleanTitle}</span>
-                            {isActive && <span className="muted-pill">Active</span>}
-                          </div>
-                          <span className="flat-row-sub mono">
-                            {b.sha256.slice(0, 8)}
-                            {b.source !== "github" ? ` · ${b.source}` : ""}
-                          </span>
-                        </div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          {!isActive && (
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={() => onSelectBuild(b.id)}
-                              disabled={isBusy}
-                            >
-                              Use
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            onClick={() => onRemoveBuild(b.id)}
-                            disabled={isBusy}
-                            title={
-                              b.source === "github"
-                                ? "Delete downloaded build from disk"
-                                : "Remove from list (keeps local file)"
-                            }
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
           )}
         </section>
       </div>

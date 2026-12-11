@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -8,16 +7,17 @@ use crate::config::{
     is_disallowed_game_exe_name, launcher_data_dir, looks_like_title_executable,
     resolve_title_executable, validate_game_dir_path, validate_game_dir_structure, victory_home_dir,
 };
-use crate::hardware::HardwareInfo;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::hardware::{GpuVendor, HardwareInfo};
 
 const FSR_FILES: [&str; 2] = [
     "amd_fidelityfx_loader_dx12.dll",
     "amd_fidelityfx_framegeneration_dx12.dll",
 ];
 const XESS_FILES: [&str; 2] = ["libxess_fg.dll", "libxell.dll"];
+pub const PC_FSR_UPSCALER_FILES: [&str; 2] = [
+    "amd_fidelityfx_loader_dx12.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+];
 const PROXY_MOD_DLLS: [&str; 7] = [
     "winmm.dll",
     "version.dll",
@@ -60,6 +60,12 @@ pub struct PreflightReport {
     pub xess_fg_installed: bool,
     #[serde(default)]
     pub xess_fg_expected_dir: Option<String>,
+    #[serde(default)]
+    pub pc_host_upscaler_installed: bool,
+    #[serde(default)]
+    pub dlss_sdk_installed: bool,
+    #[serde(default)]
+    pub mfg_unlocker_installed: bool,
     pub items: Vec<PreflightItem>,
     pub mod_proxy_dlls: Vec<String>,
 }
@@ -203,6 +209,26 @@ fn find_streamline(victory_home: &Path, build_dir: Option<&Path>) -> Option<Path
         .find(|d| d.join("sl.interposer.dll").is_file())
 }
 
+/// Locates `MFGUnlocker.dll` (installed via `MiniXS.exe get-mfg` into
+/// `%LOCALAPPDATA%\victory\mfg-unlocker\MFGUnlocker.dll`, or via `LARP_MFG_UNLOCKER_DLL`).
+pub fn find_mfg_unlocker(victory_home: &Path, build_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_path) = std::env::var("LARP_MFG_UNLOCKER_DLL") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            candidates.push(p.clone());
+            candidates.push(p.join("MFGUnlocker.dll"));
+        }
+    }
+    candidates.push(victory_home.join("mfg-unlocker").join("MFGUnlocker.dll"));
+    if let Some(bd) = build_dir {
+        candidates.push(bd.join("mfg-unlocker").join("MFGUnlocker.dll"));
+        candidates.push(bd.join("MFGUnlocker.dll"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 fn find_fsr(victory_home: &Path, build_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(env_dir) = std::env::var("VICTORY_FIDELITYFX_DIR") {
@@ -245,6 +271,55 @@ pub fn find_xess_fg_dir(build_dir: Option<&Path>, custom_xess_path: Option<&str>
     candidates
         .into_iter()
         .find(|d| XESS_FILES.iter().all(|f| d.join(f).is_file()))
+}
+
+/// Locates a PC host upscaler required by Intel XeSS FG on non-NVIDIA (AMD/Intel) GPUs so
+/// MiniXS can capture depth & motion vectors:
+/// 1. `LARP_FSR_PATH` (from custom env vars or process env) containing PC
+///    `amd_fidelityfx_loader_dx12.dll` + `amd_fidelityfx_upscaler_dx12.dll` (or `amd_fidelityfx_dx12.dll`).
+/// 2. `<victory_home>\amd-fidelityfx` (default target of `MiniXS.exe get-fsr`, which MiniXS
+///    auto-discovers for `LARP_FSR_PATH` without manual env vars).
+/// 3. `<build_dir>\dittosr`, `<build_dir>\fsr`, or `<build_dir>\fidelityfx`.
+pub fn find_pc_host_upscaler_for_xess(
+    victory_home: Option<&Path>,
+    build_dir: Option<&Path>,
+    custom_fsr_path: Option<&str>,
+) -> Option<PathBuf> {
+    let dir_has_pc_upscaler = |dir: &Path| -> bool {
+        PC_FSR_UPSCALER_FILES.iter().all(|f| dir.join(f).is_file())
+            || dir.join("amd_fidelityfx_dx12.dll").is_file()
+    };
+
+    if let Some(custom) = custom_fsr_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(custom);
+        if dir_has_pc_upscaler(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(env_dir) = std::env::var("LARP_FSR_PATH") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if dir_has_pc_upscaler(&p) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(vh) = victory_home {
+        let fidelityfx = vh.join("amd-fidelityfx");
+        if dir_has_pc_upscaler(&fidelityfx) {
+            return Some(fidelityfx);
+        }
+    }
+    if let Some(bd) = build_dir {
+        for subdir in ["dittosr", "fsr", "fidelityfx"] {
+            let candidate = bd.join(subdir);
+            if dir_has_pc_upscaler(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,7 +442,7 @@ pub fn build_virtual_memory_preflight_item(
                 "{avail_gb:.1} GB available (below {threshold:.0} GB recommended)"
             ),
             detail: format!(
-                "Low Windows virtual memory / pagefile headroom ({avail_gb:.1} GB commit left). Even with free physical RAM, enabling a System Managed pagefile prevents in-world OOM / 0xC0000409 crashes."
+                "Non-blocking warning: low live Windows commit headroom ({avail_gb:.1} GB commit left). Windows only counts your pagefile's Initial size toward live commit until it grows (so e.g. 16 GB min / 32 GB max can still show yellow unless Initial is raised to 32 GB or set to System Managed). Even with free physical RAM, keeping a System Managed pagefile (or 32 GB Initial) prevents in-world OOM / 0xC0000409 crashes."
             ),
             helper_action: None,
         }
@@ -524,7 +599,9 @@ pub async fn ensure_v2_agility_sdk_provisioned<F>(
 where
     F: FnMut(&str),
 {
-    if !build_requires_agility_sdk_620(build_version, Some(build_exe)) {
+    // The Agility SDK is Microsoft's D3D12 runtime for Windows. Under Wine and Proton, D3D12 comes
+    // from vkd3d-proton, so there is nothing to install and nothing to block the launch on.
+    if cfg!(not(windows)) || !build_requires_agility_sdk_620(build_version, Some(build_exe)) {
         return Ok(false);
     }
     let build_dir = build_exe
@@ -536,16 +613,11 @@ where
     }
 
     on_status("Installing D3D12 Agility SDK 1.620...");
-    let mut cmd = tokio::process::Command::new(build_exe);
-    cmd.arg("get-d3d12")
-        .current_dir(build_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let mut cmd = crate::runner::build_command(
+        build_exe,
+        &["get-d3d12".to_owned()],
+        Some(build_dir),
+    );
 
     let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
@@ -626,6 +698,76 @@ pub fn run_preflight_for_build(
     )
 }
 
+pub fn build_linux_runner_preflight_item(
+    runner: &crate::wine::LinuxRunnerConfig,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> PreflightItem {
+    let resolved = match crate::wine::resolve_runner(runner, find) {
+        Ok(r) => r,
+        Err(msg) => {
+            return PreflightItem {
+                id: "linux_runner".to_owned(),
+                label: "Wine runner & prefix".to_owned(),
+                status: CheckStatus::Missing,
+                summary: msg,
+                detail: "Configure Wine, umu-run, or Proton in Settings -> Linux runner."
+                    .to_owned(),
+                helper_action: None,
+            };
+        }
+    };
+
+    let Some(prefix_path) = crate::wine::effective_prefix(runner) else {
+        return PreflightItem {
+            id: "linux_runner".to_owned(),
+            label: "Wine runner & prefix".to_owned(),
+            status: CheckStatus::Missing,
+            summary: "No Wine prefix configured".to_owned(),
+            detail: "Wine prefix not found. Pick it in Settings -> Linux runner.".to_owned(),
+            helper_action: None,
+        };
+    };
+
+    let valid_prefix = crate::wine::wine_root(&prefix_path)
+        .and_then(|root| crate::wine::prefix_local_appdata(&root))
+        .is_some();
+    if !valid_prefix && resolved.kind == crate::wine::RunnerKind::Proton {
+        return PreflightItem {
+            id: "linux_runner".to_owned(),
+            label: "Wine runner & prefix".to_owned(),
+            status: CheckStatus::Ok,
+            summary: format!("{} · new prefix", resolved.program.display()),
+            detail: format!(
+                "Proton will create the prefix in {} when you first press Play.",
+                prefix_path.display()
+            ),
+            helper_action: None,
+        };
+    }
+    if !valid_prefix {
+        return PreflightItem {
+            id: "linux_runner".to_owned(),
+            label: "Wine runner & prefix".to_owned(),
+            status: CheckStatus::Missing,
+            summary: format!("Wine prefix not found at {}", prefix_path.display()),
+            detail: format!(
+                "Wine prefix not found at {}. Pick it in Settings -> Linux runner.",
+                prefix_path.display()
+            ),
+            helper_action: None,
+        };
+    }
+
+    PreflightItem {
+        id: "linux_runner".to_owned(),
+        label: "Wine runner & prefix".to_owned(),
+        status: CheckStatus::Ok,
+        summary: format!("{} · {}", resolved.program.display(), prefix_path.display()),
+        detail: "Wine runner and prefix are ready.".to_owned(),
+        helper_action: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_preflight_for_build_with_nv_state(
     title_dir: Option<&str>,
@@ -637,7 +779,16 @@ pub fn run_preflight_for_build_with_nv_state(
     nv_shader_heap_applied_exe: Option<&str>,
     nv_shader_heap_applied_mb: Option<u32>,
 ) -> PreflightReport {
-    run_preflight_full(
+    #[cfg(target_os = "linux")]
+    let runner = crate::wine::active_runner();
+    #[cfg(target_os = "linux")]
+    let linux_runner: Option<(&crate::wine::LinuxRunnerConfig, &dyn Fn(&str) -> Option<PathBuf>)> =
+        Some((&runner, &crate::wine::which_on_path));
+    #[cfg(not(target_os = "linux"))]
+    let linux_runner: Option<(&crate::wine::LinuxRunnerConfig, &dyn Fn(&str) -> Option<PathBuf>)> =
+        None;
+
+    run_preflight_full_inner(
         title_dir,
         title_exe,
         build_exe,
@@ -648,6 +799,7 @@ pub fn run_preflight_for_build_with_nv_state(
         query_windows_commit_headroom(),
         nv_shader_heap_applied_exe,
         nv_shader_heap_applied_mb,
+        linux_runner,
     )
 }
 
@@ -731,7 +883,45 @@ pub fn run_preflight_full(
     nv_shader_heap_applied_exe: Option<&str>,
     nv_shader_heap_applied_mb: Option<u32>,
 ) -> PreflightReport {
+    run_preflight_full_inner(
+        title_dir,
+        title_exe,
+        build_exe,
+        build_version,
+        hw,
+        victory_home,
+        console_profile,
+        commit_info,
+        nv_shader_heap_applied_exe,
+        nv_shader_heap_applied_mb,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_preflight_full_inner(
+    title_dir: Option<&str>,
+    title_exe: Option<&str>,
+    build_exe: Option<&str>,
+    build_version: Option<&str>,
+    hw: &HardwareInfo,
+    victory_home: &Path,
+    console_profile: &str,
+    commit_info: Option<CommitMemoryInfo>,
+    nv_shader_heap_applied_exe: Option<&str>,
+    nv_shader_heap_applied_mb: Option<u32>,
+    linux_runner: Option<(&crate::wine::LinuxRunnerConfig, &dyn Fn(&str) -> Option<PathBuf>)>,
+) -> PreflightReport {
     let mut items = Vec::new();
+    let is_linux_runner = linux_runner.is_some();
+    let linux_runner_ok = if let Some((runner_cfg, find)) = linux_runner {
+        let item = build_linux_runner_preflight_item(runner_cfg, find);
+        let ok = item.status == CheckStatus::Ok;
+        items.push(item);
+        ok
+    } else {
+        true
+    };
 
     // 1. Game folder / executable check (strictly read-only; detects via MicrosoftGame.config or generic .exe)
     let has_title_input = title_dir.is_some_and(|s| !s.trim().is_empty())
@@ -748,8 +938,8 @@ pub fn run_preflight_full(
                     id: "title_dir".to_owned(),
                     label: "Game Folder".to_owned(),
                     status: CheckStatus::Corrupt,
-                    summary: format!("{exe_name} is MiniXS, the launcher, or an installer — not a game executable"),
-                    detail: "Select your Xbox/GDK game folder (containing MicrosoftGame.config) or game .exe in Setup — MiniXS itself is managed automatically on the Play screen."
+                    summary: format!("{exe_name} is not game_scarlett_master.exe (unrelated launcher, installer, or unsupported build)"),
+                    detail: "Select your Xbox/GDK game folder containing a clean, unmodified game_scarlett_master.exe and MicrosoftGame.config (not AmericasLauncher.exe, MiniXS.exe, or this launcher)."
                         .to_owned(),
                     helper_action: None,
                 });
@@ -789,8 +979,8 @@ pub fn run_preflight_full(
                 )
             } else {
                 (
-                    "No valid game .exe was found in the selected folder".to_owned(),
-                    "Select the folder containing your Xbox/GDK game files (with MicrosoftGame.config) — NOT MiniXS.exe or this launcher — or click Pick Game .exe... in Setup."
+                    "Could not find game_scarlett_master.exe in the selected folder".to_owned(),
+                    "Select the Xbox/GDK game folder containing game_scarlett_master.exe and MicrosoftGame.config (not AmericasLauncher.exe, MiniXS.exe, or this launcher), or click Pick Game .exe... in Setup."
                         .to_owned(),
                 )
             };
@@ -902,8 +1092,10 @@ pub fn run_preflight_full(
     }
 
     // 2c. Windows Virtual Memory (Commit) headroom check (non-blocking warning when pagefile is tiny/disabled)
-    if let Some(info) = commit_info {
-        items.push(build_virtual_memory_preflight_item(info, console_profile));
+    if !is_linux_runner {
+        if let Some(info) = commit_info {
+            items.push(build_virtual_memory_preflight_item(info, console_profile));
+        }
     }
 
     // 3. D3D12 Agility SDK (Required on Windows 10 for v1.x; >= 1.620 REQUIRED and blocking on
@@ -913,6 +1105,7 @@ pub fn run_preflight_full(
         build_requires_agility_sdk_620(build_version, build_exe.map(Path::new));
     let mut agility_ok_for_v2 = true;
     let agility_path = build_dir.map(|d| d.join("D3D12").join("D3D12Core.dll"));
+    if !is_linux_runner {
     match agility_path {
         Some(ref p) if p.is_file() => match validate_dll(p) {
             Ok(_) => {
@@ -1016,11 +1209,20 @@ pub fn run_preflight_full(
             }
         }
     }
+    }
+
+    let victory_home_label = if is_linux_runner {
+        victory_home.display().to_string()
+    } else {
+        "%LOCALAPPDATA%\\victory".to_owned()
+    };
 
     // 4. NVIDIA DLSS / Streamline SDK
+    let mut dlss_sdk_installed = false;
     match find_streamline(victory_home, build_dir) {
         Some(dir) => match validate_dll(&dir.join("sl.interposer.dll")) {
             Ok(_) => {
+                dlss_sdk_installed = true;
                 items.push(PreflightItem {
                     id: "dlss_sdk".to_owned(),
                     label: "NVIDIA DLSS & Frame Gen SDK".to_owned(),
@@ -1058,13 +1260,17 @@ pub fn run_preflight_full(
                 label: "NVIDIA DLSS & Frame Gen SDK".to_owned(),
                 status,
                 summary,
-                detail: "Downloads NVIDIA Streamline (~70 MB) into %LOCALAPPDATA%\\victory via MiniVI.exe get-dlss.".to_owned(),
+                detail: format!("Downloads NVIDIA Streamline (~70 MB) into {victory_home_label} via MiniVI.exe get-dlss."),
                 helper_action: Some("get-dlss".to_owned()),
             });
         }
     }
 
-    // 5. AMD FSR 3 Frame Generation SDK
+    // 5. AMD FidelityFX SDK (FSR 3 Frame Generation + PC Host Upscaler)
+    let is_amd_gpu = hw.gpu.vendor == GpuVendor::Amd;
+    let active_bin_for_sdk = build_exe
+        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+        .unwrap_or("MiniXS.exe");
     match find_fsr(victory_home, build_dir) {
         Some(dir) => {
             let broken = FSR_FILES
@@ -1073,7 +1279,7 @@ pub fn run_preflight_full(
             if let Some(err) = broken {
                 items.push(PreflightItem {
                     id: "fsr_sdk".to_owned(),
-                    label: "AMD FSR 3 Frame Generation".to_owned(),
+                    label: "AMD FidelityFX SDK (FSR / XeSS FG)".to_owned(),
                     status: CheckStatus::Corrupt,
                     summary: "One or more FidelityFX DLLs appear corrupt".to_owned(),
                     detail: err,
@@ -1082,10 +1288,10 @@ pub fn run_preflight_full(
             } else {
                 items.push(PreflightItem {
                     id: "fsr_sdk".to_owned(),
-                    label: "AMD FSR 3 Frame Generation".to_owned(),
+                    label: "AMD FidelityFX SDK (FSR / XeSS FG)".to_owned(),
                     status: CheckStatus::Ok,
                     summary: "Installed (FidelityFX DLLs verified)".to_owned(),
-                    detail: "AMD FSR 3 2x frame generation is ready when enabled.".to_owned(),
+                    detail: "AMD FidelityFX PC upscaler & FSR 3 frame generation DLLs are ready and auto-discovered by MiniXS.".to_owned(),
                     helper_action: Some("get-fsr".to_owned()),
                 });
             }
@@ -1093,10 +1299,30 @@ pub fn run_preflight_full(
         None => {
             items.push(PreflightItem {
                 id: "fsr_sdk".to_owned(),
-                label: "AMD FSR 3 Frame Generation".to_owned(),
-                status: CheckStatus::Optional,
-                summary: "Not installed (optional)".to_owned(),
-                detail: "Downloads AMD FidelityFX (~30 MB) into %LOCALAPPDATA%\\victory via MiniVI.exe get-fsr.".to_owned(),
+                label: "AMD FidelityFX SDK (FSR / XeSS FG)".to_owned(),
+                status: if is_amd_gpu && !is_linux_runner {
+                    CheckStatus::Warning
+                } else {
+                    CheckStatus::Optional
+                },
+                summary: if is_linux_runner {
+                    "Not installed yet (required on Linux)".to_owned()
+                } else if is_amd_gpu {
+                    "Recommended on AMD GPUs (required for Series S & XeSS FG)".to_owned()
+                } else {
+                    "Not installed (optional)".to_owned()
+                },
+                detail: if is_linux_runner {
+                    format!("Without it the 3D world is black. Downloaded into {victory_home_label} when you press Play.")
+                } else if is_amd_gpu {
+                    format!(
+                        "Installs AMD FidelityFX PC upscaler & FSR 3 DLLs (~30 MB) into {victory_home_label}\\amd-fidelityfx via {active_bin_for_sdk} get-fsr. Prevents Series S black screens, Xbox FSR4 mismatch crashes, and enables zero-config XeSS Frame Generation."
+                    )
+                } else {
+                    format!(
+                        "Downloads AMD FidelityFX (~30 MB) into {victory_home_label}\\amd-fidelityfx via {active_bin_for_sdk} get-fsr."
+                    )
+                },
                 helper_action: Some("get-fsr".to_owned()),
             });
         }
@@ -1172,9 +1398,17 @@ pub fn run_preflight_full(
             CheckStatus::Optional
         },
         summary: if larp_warm {
-            "Shader & Pipeline cache warm (%LOCALAPPDATA%\\larp\\cache)".to_owned()
+            if is_linux_runner {
+                format!("Shader & Pipeline cache warm ({victory_home_label})")
+            } else {
+                "Shader & Pipeline cache warm (%LOCALAPPDATA%\\larp\\cache)".to_owned()
+            }
         } else if victory_warm {
-            "Cache present in %LOCALAPPDATA%\\victory".to_owned()
+            if is_linux_runner {
+                format!("Cache present in {victory_home_label}")
+            } else {
+                "Cache present in %LOCALAPPDATA%\\victory".to_owned()
+            }
         } else if needs_agility_620 {
             "Compiles & caches automatically on first launch into %LOCALAPPDATA%\\larp\\cache"
                 .to_owned()
@@ -1182,15 +1416,19 @@ pub fn run_preflight_full(
             "No preloaded cache yet (recommended before first launch)".to_owned()
         },
         detail: if needs_agility_620 {
-            "MiniXS v2.0+ compiles and caches GPU pipelines automatically on demand in %LOCALAPPDATA%\\larp\\cache\\pipelines\\blobs-* (2–3 min of background compilation on a new build is normal).".to_owned()
+            "MiniXS v2.1 compiles pipelines automatically on first Play (~5–15 min once) and caches them in %LOCALAPPDATA%\\larp\\cache.".to_owned()
         } else {
             "Runs fast MiniVI.exe shaders + warm --used (~4 min) to translate shaders and warm used pipelines upfront.".to_owned()
         },
-        helper_action: Some("preload".to_owned()),
+        helper_action: if needs_agility_620 {
+            None
+        } else {
+            Some("preload".to_owned())
+        },
     });
 
     // 6b. NVIDIA Shader Heap driver profile helper (NVIDIA GPUs + MiniXS v2.0 builds)
-    if hw.gpu.vendor == crate::hardware::GpuVendor::Nvidia && needs_agility_620 {
+    if !is_linux_runner && hw.gpu.vendor == crate::hardware::GpuVendor::Nvidia && needs_agility_620 {
         let prev_applied = nv_shader_heap_applied_exe
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1245,14 +1483,23 @@ pub fn run_preflight_full(
         })
         .unwrap_or_default();
 
+    let pc_host_upscaler_installed =
+        find_pc_host_upscaler_for_xess(Some(victory_home), build_dir, None).is_some();
+    let mfg_unlocker_installed = find_mfg_unlocker(victory_home, build_dir)
+        .map(|p| validate_dll(&p).is_ok())
+        .unwrap_or(false);
+
     PreflightReport {
-        ready_to_play: title_dir_valid && build_valid && agility_ok_for_v2,
+        ready_to_play: title_dir_valid && build_valid && agility_ok_for_v2 && linux_runner_ok,
         title_dir_valid,
         build_valid,
         victory_home_exists: victory_home.is_dir(),
         is_v2_build: needs_agility_620,
         xess_fg_installed,
         xess_fg_expected_dir,
+        pc_host_upscaler_installed,
+        dlss_sdk_installed,
+        mfg_unlocker_installed,
         items,
         mod_proxy_dlls,
     }
@@ -1469,6 +1716,8 @@ mod tests {
         let sx_warn = build_virtual_memory_preflight_item(mid, "series-x");
         assert_eq!(sx_warn.status, CheckStatus::Warning);
         assert!(sx_warn.detail.contains("22.0 GB commit left"));
+        assert!(sx_warn.detail.contains("Non-blocking warning"));
+        assert!(sx_warn.detail.contains("Initial size"));
         assert!(sx_warn.detail.contains("0xC0000409"));
         assert!(sx_warn.detail.contains("System Managed pagefile"));
 
@@ -1922,6 +2171,10 @@ mod tests {
         );
         let before_item = before.items.iter().find(|i| i.id == "shader_preload").unwrap();
         assert_eq!(before_item.status, CheckStatus::Optional);
+        assert_eq!(before_item.helper_action, None);
+        assert!(before_item
+            .detail
+            .contains("MiniXS v2.1 compiles pipelines automatically on first Play"));
 
         // Write MiniXS v2.1+ warm manifest under sibling `larp/cache/pipelines/blobs-*`
         let larp_blobs = temp
@@ -1951,6 +2204,19 @@ mod tests {
             after_item.summary.contains("larp\\cache"),
             "unexpected summary: {}",
             after_item.summary
+        );
+    }
+
+    #[test]
+    fn runner_row_error_when_no_runner() {
+        let cfg = crate::wine::LinuxRunnerConfig::default();
+        let item = build_linux_runner_preflight_item(&cfg, &|_| None);
+        assert_eq!(item.id, "linux_runner");
+        assert_eq!(item.status, CheckStatus::Missing);
+        assert!(
+            item.summary.contains("No Wine runner found"),
+            "got: {}",
+            item.summary
         );
     }
 
@@ -2017,5 +2283,203 @@ mod tests {
             find_xess_fg_dir(None, Some(custom_dir.to_str().unwrap())),
             Some(custom_dir)
         );
+    }
+
+    #[test]
+    fn runner_row_error_when_prefix_uninitialised() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::wine::LinuxRunnerConfig {
+            kind: crate::wine::RunnerKind::Wine,
+            command: None,
+            prefix: Some(dir.path().to_string_lossy().into_owned()),
+            env: Vec::new(),
+        };
+        let item = build_linux_runner_preflight_item(&cfg, &|bin| {
+            (bin == "wine").then(|| PathBuf::from("/usr/bin/wine"))
+        });
+        assert_eq!(item.status, CheckStatus::Missing);
+        assert!(
+            item.detail.contains(&dir.path().to_string_lossy().to_string()),
+            "got: {}",
+            item.detail
+        );
+    }
+
+    #[test]
+    fn runner_row_ok_for_proton_without_a_prefix_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::wine::LinuxRunnerConfig {
+            kind: crate::wine::RunnerKind::Proton,
+            command: None,
+            prefix: Some(dir.path().to_string_lossy().into_owned()),
+            env: Vec::new(),
+        };
+        let item = build_linux_runner_preflight_item(&cfg, &|bin| {
+            (bin == "proton").then(|| PathBuf::from("/opt/proton/proton"))
+        });
+        assert_eq!(item.status, CheckStatus::Ok);
+        assert!(item.detail.contains("will create"), "got: {}", item.detail);
+    }
+
+    #[test]
+    fn runner_row_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("drive_c/users/u/AppData/Local")).unwrap();
+        let cfg = crate::wine::LinuxRunnerConfig {
+            kind: crate::wine::RunnerKind::Wine,
+            command: None,
+            prefix: Some(dir.path().to_string_lossy().into_owned()),
+            env: Vec::new(),
+        };
+        let item = build_linux_runner_preflight_item(&cfg, &|bin| {
+            (bin == "wine").then(|| PathBuf::from("/usr/bin/wine"))
+        });
+        assert_eq!(item.status, CheckStatus::Ok);
+        assert!(item.summary.contains("/usr/bin/wine"));
+        assert!(item.summary.contains(&dir.path().to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn detects_pc_host_upscaler_for_amd_intel_xess_fg() {
+        let temp = tempfile::tempdir().unwrap();
+        let victory_home = temp.path().join("victory");
+        let build_dir = temp.path().join("build");
+        std::fs::create_dir_all(&victory_home).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+
+        assert!(find_pc_host_upscaler_for_xess(Some(&victory_home), Some(&build_dir), None).is_none());
+
+        // 1. Auto-discovers `<victory_home>\amd-fidelityfx` (populated by `MiniXS.exe get-fsr`)
+        let vh_fsr = victory_home.join("amd-fidelityfx");
+        std::fs::create_dir_all(&vh_fsr).unwrap();
+        std::fs::write(vh_fsr.join("amd_fidelityfx_loader_dx12.dll"), b"MZ").unwrap();
+        std::fs::write(vh_fsr.join("amd_fidelityfx_upscaler_dx12.dll"), b"MZ").unwrap();
+        assert_eq!(
+            find_pc_host_upscaler_for_xess(Some(&victory_home), Some(&build_dir), None),
+            Some(vh_fsr.clone())
+        );
+
+        // 2. Also checks `<build_dir>\fsr`, `<build_dir>\fidelityfx`, and `<build_dir>\dittosr`
+        let build_fsr = build_dir.join("fsr");
+        std::fs::create_dir_all(&build_fsr).unwrap();
+        std::fs::write(build_fsr.join("amd_fidelityfx_dx12.dll"), b"MZ").unwrap();
+        assert_eq!(
+            find_pc_host_upscaler_for_xess(None, Some(&build_dir), None),
+            Some(build_fsr)
+        );
+
+        let dittosr = build_dir.join("dittosr");
+        std::fs::create_dir_all(&dittosr).unwrap();
+        std::fs::write(dittosr.join("amd_fidelityfx_dx12.dll"), b"MZ").unwrap();
+        assert_eq!(
+            find_pc_host_upscaler_for_xess(None, Some(&build_dir), None),
+            Some(dittosr)
+        );
+
+        // 3. Explicit custom LARP_FSR_PATH takes priority when valid
+        let fsr_dir = temp.path().join("pc_fsr");
+        std::fs::create_dir_all(&fsr_dir).unwrap();
+        std::fs::write(fsr_dir.join("amd_fidelityfx_loader_dx12.dll"), b"MZ").unwrap();
+        assert!(find_pc_host_upscaler_for_xess(None, None, Some(fsr_dir.to_str().unwrap())).is_none());
+        std::fs::write(fsr_dir.join("amd_fidelityfx_upscaler_dx12.dll"), b"MZ").unwrap();
+        assert_eq!(
+            find_pc_host_upscaler_for_xess(None, None, Some(fsr_dir.to_str().unwrap())),
+            Some(fsr_dir)
+        );
+    }
+
+    #[test]
+    fn preflight_marks_fidelityfx_sdk_as_warning_on_amd_gpus_when_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let victory_home = temp.path().join("victory");
+        std::fs::create_dir_all(&victory_home).unwrap();
+
+        let amd_gpu = make_gpu_info("AMD Radeon RX 9060 XT".to_owned(), 0x1002, 0, 16303, 8192);
+        let amd_hw = HardwareInfo {
+            gpu: amd_gpu.clone(),
+            all_gpus: vec![amd_gpu],
+            system_ram_mb: 32768,
+            system_ram_gb_label: "32 GB".to_owned(),
+            os_name: "Windows 11".to_owned(),
+            os_build: 26100,
+            is_windows_10: false,
+            cpu_logical_cores: 16,
+            cpu_name: "Test CPU".to_owned(),
+            gpu_driver: Some("25.3.1".to_owned()),
+        };
+
+        let report = run_preflight_full_inner(
+            None,
+            None,
+            None,
+            Some("v2.1.1"),
+            &amd_hw,
+            &victory_home,
+            "series-s",
+            None,
+            None,
+            None,
+            None,
+        );
+        let fsr_item = report.items.iter().find(|i| i.id == "fsr_sdk").unwrap();
+        assert_eq!(fsr_item.status, CheckStatus::Warning);
+        assert!(fsr_item.summary.contains("Series S"));
+        assert_eq!(fsr_item.helper_action.as_deref(), Some("get-fsr"));
+    }
+
+    #[test]
+    fn detects_mfg_unlocker_and_dlss_sdk_status_in_preflight() {
+        let temp = tempfile::tempdir().unwrap();
+        let victory_home = temp.path().join("victory");
+        std::fs::create_dir_all(&victory_home).unwrap();
+
+        let hw = sample_hw(false);
+        let before = run_preflight_full_inner(
+            None,
+            None,
+            None,
+            Some("v2.1.2"),
+            &hw,
+            &victory_home,
+            "series-x",
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(!before.dlss_sdk_installed);
+        assert!(!before.mfg_unlocker_installed);
+
+        let mut fake_dll = vec![0u8; 2048];
+        fake_dll[0] = b'M';
+        fake_dll[1] = b'Z';
+
+        let sl = victory_home
+            .join("nvidia-sdk")
+            .join("Streamline")
+            .join("bin")
+            .join("x64");
+        std::fs::create_dir_all(&sl).unwrap();
+        std::fs::write(sl.join("sl.interposer.dll"), &fake_dll).unwrap();
+
+        let mfg = victory_home.join("mfg-unlocker");
+        std::fs::create_dir_all(&mfg).unwrap();
+        std::fs::write(mfg.join("MFGUnlocker.dll"), &fake_dll).unwrap();
+
+        let after = run_preflight_full_inner(
+            None,
+            None,
+            None,
+            Some("v2.1.2"),
+            &hw,
+            &victory_home,
+            "series-x",
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(after.dlss_sdk_installed);
+        assert!(after.mfg_unlocker_installed);
     }
 }

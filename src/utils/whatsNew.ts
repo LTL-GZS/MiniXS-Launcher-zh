@@ -187,7 +187,9 @@ export function parseWhatsNewBullets(
 }
 
 export const FALLBACK_LAUNCHER_HIGHLIGHTS: string[] = [
-  "Fixed MiniXS Doctor false-positive crash popups when pressing Stop or closing MiniXS cleanly: Stop now reports 'stopped by user' (no MXS-501 popup), Windows user-close exit codes (0xC000013A / 0x40010004) are never treated as crashes, and 60s+ user-stopped sessions still contribute unseen pipeline hashes when opted in.",
-  "Improved XeSS Frame Gen compatibility & Doctor diagnosis: recognizes unsupported --fg-type 'xess' on older builds as MXS-302 with clear upgrade guidance and guards selecting XeSS in Settings on builds older than v2.1.1-rc.4.",
-  "Doctor crash modal now auto-expands 'Matched log lines' when 1–3 lines matched so you see the exact error immediately without clicking.",
+  "Interactive Controls & Keybinds editor (controls.ini) in Settings: Auto physical-scancode mode + QWERTY / AZERTY / QWERTZ layout presets, click-to-rebind keyboard and mouse buttons, Scroll-Wheel Scope Zoom, and MiniXS v2.1.2-rc.7 FOV sliders (3rd/1st person on-foot & vehicle, synced with F10).",
+  "Contextual GPU Playability bar on Play: automatically checks live community results for your active GPU with direct filtered links to playability.minixs.dev (and degrades cleanly when offline or on zero-run GPUs).",
+  "KittyCat Rev 2 UX polish: high-visibility shader compilation wait notice (5–30 min on first launch/cache clear), prominent Doctor crash summary cards on Play & Lab Runs, persisted X-dismissable banners, clearer Saves/Cache labels, post-SDK install restart confirmation, Core Graphics grouping, collapsible Telemetry, and standardized Copied! feedback.",
+  "Native Linux get-mfg installer (SHA-256 verified MFGUnlocker v1.7.2 without Proton PowerShell) and clean vkd3d-proton skip for get-d3d12.",
+  "Completed MiniXS branding polish across the XS sidebar/updater monogram, MiniXS_Bot instructions, and minixs-report-*.zip bundles (with thanks to Kelvaroq at https://kelvaroq.eu and KittyCat).",
 ];

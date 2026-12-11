@@ -19,8 +19,10 @@ if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force
 Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
 $src = (Get-ChildItem -LiteralPath $dir -Directory | Select-Object -First 1).FullName
 
-Write-Host "[2/3] 覆盖源码（src\i18n、scripts、一键脚本、说明文档会自动保留）..."
-robocopy $src $root /E /XD node_modules dist target /NFL /NDL /NJH /NJS /NP | Out-Null
+Write-Host "[2/3] 覆盖源码（src\i18n、scripts、一键脚本、说明文档、.github 会自动保留）..."
+# 不覆盖 .github：一是保留我们自己的构建工作流，二是 GitHub 的 GITHUB_TOKEN
+# 没有 workflows 权限，同步过来的上游工作流文件会导致 push 被拒
+robocopy $src $root /E /XD node_modules dist target .github /NFL /NDL /NJH /NJS /NP | Out-Null
 # robocopy 正常也会返回 1~7（表示有文件被复制），别让它污染脚本退出码
 if ($LASTEXITCODE -ge 8) { throw "robocopy 失败，退出码 $LASTEXITCODE" }
 $global:LASTEXITCODE = 0

@@ -56,7 +56,22 @@ for (const f of files) {
       "&#39;": "'", "&nbsp;": " ", "&mdash;": "—", "&ndash;": "–",
       "&times;": "×", "&rarr;": "→", "&#x2713;": "✓", "&hellip;": "…",
     };
-    const n = norm(t.replace(/&[a-zA-Z#0-9]+;/g, (m) => ENT[m] ?? m));
+    // 源码字面量里的转义要先还原成真实字符，否则含 \\ 路径的句子会永远被算作未翻译
+    const unesc = (s) =>
+      s
+        .replace(/\\\\/g, "\u0000")
+        .replace(/\\u\{([0-9a-fA-F]+)\}/g, (m, h) => {
+          try {
+            return String.fromCodePoint(parseInt(h, 16));
+          } catch {
+            return m;
+          }
+        })
+        .replace(/\\u([0-9a-fA-F]{4})/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
+        .replace(/\\x([0-9a-fA-F]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)))
+        .replace(/\\[nrt]/g, " ")
+        .replace(/\u0000/g, "\\");
+    const n = norm(unesc(t).replace(/&[a-zA-Z#0-9]+;/g, (m) => ENT[m] ?? m));
     if (!isEnglishish(n)) return;
     if (!found.has(n)) found.set(n, new Set());
     found.get(n).add(rel);

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -136,6 +136,7 @@ pub struct ActivePlaySession {
     pub minivi_version: String,
     pub active_profile_id: String,
     pub build_sha: Option<String>,
+    pub f10_sync_path: Option<std::path::PathBuf>,
 }
 
 /// Clear user-facing error returned when a launcher self-update is attempted while a game or
@@ -270,9 +271,28 @@ fn filetime_to_unix_secs(ft: windows::Win32::Foundation::FILETIME) -> u64 {
     (ticks / 10_000_000).saturating_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
 }
 
+pub fn parse_proc_stat_pgrp(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    let mut parts = after_comm.split_whitespace();
+    let _state = parts.next()?;
+    let _ppid = parts.next()?;
+    parts.next()?.parse::<u32>().ok()
+}
+
+pub fn cmdline_names_minivi(cmdline: &[u8]) -> bool {
+    cmdline
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .any(|arg| {
+            let text = String::from_utf8_lossy(arg);
+            is_minivi_image_path(&text)
+        })
+}
+
 /// Verifies on Windows that `pid` is STILL alive AND its image name is `MiniVI.exe` (or legacy
 /// `victory.exe`) AND its creation time is consistent with `started_at_unix` (preventing recycled
-/// PID false positives).
+/// PID false positives). On Linux, checks `/proc` for a process in `pgrp == pid` whose cmdline
+/// names `MiniXS.exe` / `MiniVI.exe` / `victory.exe`.
 pub fn is_pid_live_minivi_process(pid: u32, started_at_unix: Option<u64>) -> bool {
     if pid == 0 {
         return false;
@@ -338,7 +358,36 @@ pub fn is_pid_live_minivi_process(pid: u32, started_at_unix: Option<u64>) -> boo
             true
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = started_at_unix;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if name.parse::<u32>().is_err() {
+                continue;
+            }
+            let proc_dir = entry.path();
+            let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else {
+                continue;
+            };
+            if parse_proc_stat_pgrp(&stat) != Some(pid) {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read(proc_dir.join("cmdline")) else {
+                continue;
+            };
+            if cmdline_names_minivi(&cmdline) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = started_at_unix;
         false
@@ -380,7 +429,14 @@ fn wait_for_pid_exit_blocking(pid: u32, started_at_unix: Option<u64>) -> Option<
         }
         None
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        while is_pid_live_minivi_process(pid, started_at_unix) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (pid, started_at_unix);
         None
@@ -426,6 +482,7 @@ pub fn reconcile_and_reattach_on_startup(
                 minivi_version: rec.minivi_version.clone(),
                 active_profile_id: rec.active_profile_id.clone(),
                 build_sha: None,
+                f10_sync_path: None,
             });
             runner_state.status = ProcessStatusPayload {
                 phase: ProcessPhase::Running,
@@ -1511,20 +1568,126 @@ pub fn parse_preload_progress(
     None
 }
 
-/// Builds a Tokio command that executes either a native `.exe` directly or a `.bat`/`.cmd`
-/// mock stub cleanly via `cmd.exe /C`, with `CREATE_NO_WINDOW` on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedSpawn {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub fn wrap_for_wine(
+    runner: &crate::wine::ResolvedRunner,
+    exe: &Path,
+    args: &[String],
+    is_host_path: &dyn Fn(&str) -> bool,
+) -> WrappedSpawn {
+    let mut final_args = runner.pre_args.clone();
+    final_args.push(exe.to_string_lossy().into_owned());
+    let mut after_set = false;
+    for arg in args {
+        if after_set {
+            after_set = false;
+            if let Some((k, v)) = arg.split_once('=') {
+                if crate::wine::is_path_env_key(k) && v.starts_with('/') {
+                    final_args.push(format!("{k}={}", crate::wine::to_wine_path(v)));
+                    continue;
+                }
+            }
+        }
+        if arg == "--set" {
+            after_set = true;
+        }
+        if is_host_path(arg) {
+            final_args.push(crate::wine::to_wine_path(arg));
+        } else {
+            final_args.push(arg.clone());
+        }
+    }
+    let mut program = runner.program.clone();
+    if runner.kind == crate::wine::RunnerKind::Proton {
+        let mut shell_args = vec![
+            "-c".to_owned(),
+            PROTON_SCRIPT.to_owned(),
+            program.to_string_lossy().into_owned(),
+        ];
+        shell_args.append(&mut final_args);
+        final_args = shell_args;
+        program = PathBuf::from("/bin/sh");
+    }
+    WrappedSpawn {
+        program,
+        args: final_args,
+        env: runner.env.clone(),
+    }
+}
+
+/// `proton run` starts programs through its `steam.exe`, which gives them a console window of
+/// their own, so their output never reaches the launcher. `runinprefix` keeps the pipes but does
+/// not create or update the prefix; any other verb does, and `getcompatpath` opens nothing.
+/// `$0` is the proton script.
+const PROTON_SCRIPT: &str = r#""$0" getcompatpath / >/dev/null 2>&1; exec "$0" "$@""#;
+
+pub fn convert_path_env(env: &mut Vec<(String, String)>) {
+    for (k, v) in env.iter_mut() {
+        if crate::wine::is_path_env_key(k) && v.starts_with('/') {
+            *v = crate::wine::to_wine_path(v);
+        }
+    }
+}
+
+/// Builds a Tokio command that executes either a native `.exe` directly (wrapped through the
+/// configured Wine-family runner on Linux) or a `.bat`/`.cmd` mock stub cleanly via `cmd.exe /C`,
+/// with `CREATE_NO_WINDOW` on Windows.
 pub fn build_command(exe_path: &Path, args: &[String], working_dir: Option<&Path>) -> Command {
     let is_batch = exe_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
 
-    let mut cmd = if is_batch && cfg!(windows) {
+    let is_exe = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+
+    #[cfg(windows)]
+    let mut cmd = if is_batch {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(exe_path);
         c.args(args);
         c
     } else {
+        let _ = is_exe;
+        let mut c = Command::new(exe_path);
+        c.args(args);
+        c
+    };
+
+    #[cfg(not(windows))]
+    let mut cmd = if is_exe {
+        let _ = is_batch;
+        match crate::wine::resolve_runner(
+            &crate::wine::active_runner(),
+            &crate::wine::which_on_path,
+        ) {
+            Ok(resolved) => {
+                let wrapped = wrap_for_wine(&resolved, exe_path, args, &|s| {
+                    s.starts_with('/') && Path::new(s).exists()
+                });
+                let mut c = Command::new(&wrapped.program);
+                c.args(&wrapped.args);
+                for (k, v) in &wrapped.env {
+                    c.env(k, v);
+                }
+                c
+            }
+            Err(msg) => {
+                let mut c = Command::new("sh");
+                c.args(["-c", "printf '%s\\n' \"$1\" >&2; exit 127", "_", &msg]);
+                c
+            }
+        }
+    } else {
+        let _ = is_batch;
         let mut c = Command::new(exe_path);
         c.args(args);
         c
@@ -1537,6 +1700,9 @@ pub fn build_command(exe_path: &Path, args: &[String], working_dir: Option<&Path
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(not(windows))]
+    crate::wine::strip_appimage_env(cmd.as_std_mut());
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1553,6 +1719,24 @@ pub async fn run_captured(
     extra_env: &[(&str, &str)],
 ) -> Result<(i32, Vec<ProcessLogLine>)> {
     let mut cmd = build_command(exe_path, args, working_dir);
+    #[cfg(not(windows))]
+    {
+        let mut owned_env: Vec<(String, String)> = extra_env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        if exe_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            convert_path_env(&mut owned_env);
+        }
+        for (k, v) in &owned_env {
+            cmd.env(k, v);
+        }
+    }
+    #[cfg(windows)]
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1748,15 +1932,43 @@ fn spawn_managed_process_inner(
     }
     let shots_dir = crate::screenshots::screenshots_dir(&crate::config::victory_home_dir());
     let _ = std::fs::create_dir_all(&shots_dir);
-    if !extra_env
+    let mut launch_env = extra_env.clone();
+    // Delete any stale `f10-sync.json` right before spawning `MiniXS.exe play` so previous
+    // sessions never bleed into a fresh launch.
+    if phase == ProcessPhase::Running {
+        if let Some((_, raw_sync_path)) = launch_env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("LARP_F10_SYNC_PATH"))
+        {
+            let host_sync_path = PathBuf::from(raw_sync_path);
+            if let Some(parent) = host_sync_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(&host_sync_path);
+        }
+    }
+    if !launch_env
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("LARP_SCREENSHOT_DIR"))
     {
-        cmd.env("LARP_SCREENSHOT_DIR", &shots_dir);
+        launch_env.push((
+            "LARP_SCREENSHOT_DIR".to_owned(),
+            shots_dir.to_string_lossy().into_owned(),
+        ));
     }
-    for (k, v) in &extra_env {
+    #[cfg(not(windows))]
+    if exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        convert_path_env(&mut launch_env);
+    }
+    for (k, v) in &launch_env {
         cmd.env(k, v);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -2283,13 +2495,7 @@ pub async fn skip_warmup_and_launch(app: AppHandle, runner: SharedRunner) -> Res
     };
 
     if let Some(pid) = pid {
-        #[cfg(windows)]
-        {
-            let mut kill = Command::new("taskkill");
-            kill.args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW);
-            let _ = kill.status().await;
-        }
+        stop_process_tree(pid).await;
         // Wait briefly for the preload exit task to release `active_pid`.
         for _ in 0..20 {
             if runner.lock().await.active_pid.is_none() {
@@ -2406,6 +2612,37 @@ pub fn decide_post_session_doctor_action(
     (should_save, should_popup)
 }
 
+/// Consumes `f10-sync.json` at `sync_path` into both the live in-memory `AppState.config` and
+/// on-disk `config.json`, emitting `"f10-settings-synced"` when any settings changed.
+pub async fn sync_f10_settings_from_disk(
+    app: &AppHandle,
+    sync_path: &Path,
+) -> Result<Option<crate::config::F10SettingsSyncedPayload>> {
+    if !sync_path.is_file() {
+        return Ok(None);
+    }
+    let cfg_path = crate::config::config_file_path();
+    let synced = if let Some(state) = app.try_state::<crate::AppState>() {
+        let mut cfg = state.config.lock().await;
+        let res = crate::config::consume_f10_sync_file(sync_path, &mut cfg)?;
+        if res.is_some() {
+            crate::config::save_config_to(&cfg_path, &cfg)?;
+        }
+        res
+    } else {
+        let mut cfg = crate::config::load_config_from(&cfg_path);
+        let res = crate::config::consume_f10_sync_file(sync_path, &mut cfg)?;
+        if res.is_some() {
+            crate::config::save_config_to(&cfg_path, &cfg)?;
+        }
+        res
+    };
+    if let Some(ref payload) = synced {
+        let _ = app.emit("f10-settings-synced", payload);
+    }
+    Ok(synced)
+}
+
 /// Finalizes a finished gameplay session (called by both normal managed exits and re-attached
 /// orphaned-process exits): attaches PresentMon CSVs, finalizes Lab Runs, parses `minivi-play-*.log`,
 /// sends anonymous `game_exit` telemetry (if opted in), and surfaces the post-run Share Logs flow.
@@ -2416,9 +2653,21 @@ async fn finalize_finished_play_session(
     finished_play_session: Option<(ActivePlaySession, Option<i32>, String)>,
     finished_presentmon: Option<crate::presentmon::ActivePresentMonSession>,
 ) {
-    // Brief pause so MiniVI.exe finishes flushing minivi-play-*.log before parsing.
+    // Brief pause so MiniVI.exe finishes flushing minivi-play-*.log & f10-sync.json before parsing.
     if finished_lab_run.is_some() || finished_play_session.is_some() {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
+    // Consume any in-game F10 setting edits immediately on game exit.
+    if let Some((ref session, _, _)) = finished_play_session {
+        let sync_path = session.f10_sync_path.clone().unwrap_or_else(|| {
+            let cfg = crate::config::load_config_from(&crate::config::config_file_path());
+            crate::config::f10_sync_file_path(
+                &crate::config::victory_home_dir(),
+                &cfg.launch_settings,
+            )
+        });
+        let _ = sync_f10_settings_from_disk(app, &sync_path).await;
     }
 
     // Wait up to 3s for automatic PresentMon capture to flush & exit cleanly (or terminate gracefully).
@@ -2844,7 +3093,66 @@ async fn finalize_finished_play_session(
     }
 }
 
-/// Stops the currently running managed process tree (Windows `taskkill /PID <pid> /T /F`).
+async fn stop_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut kill = Command::new("taskkill");
+        kill.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = kill.status().await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if pid > 0 {
+            if let Ok(pgid) = libc::pid_t::try_from(pid) {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    if !is_pid_live_minivi_process(pid, None) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            if let Ok(resolved) = crate::wine::resolve_runner(
+                &crate::wine::active_runner(),
+                &crate::wine::which_on_path,
+            ) {
+                if resolved.kind == crate::wine::RunnerKind::Wine {
+                    let wineserver = resolved
+                        .program
+                        .parent()
+                        .map(|d| d.join("wineserver"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| crate::wine::which_on_path("wineserver"));
+                    if let Some(ws) = wineserver {
+                        let mut cmd = Command::new(ws);
+                        cmd.arg("-k");
+                        crate::wine::strip_appimage_env(cmd.as_std_mut());
+                        for (k, v) in &resolved.env {
+                            if k == "WINEPREFIX" {
+                                cmd.env(k, v);
+                            }
+                        }
+                        let _ = cmd.status().await;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Stops the currently running managed process tree (Windows `taskkill /PID <pid> /T /F`,
+/// Linux process-group SIGTERM -> SIGKILL + `wineserver -k`).
 pub async fn stop_active_process(app: &AppHandle, runner: &SharedRunner) -> Result<()> {
     let pid = {
         let mut guard = runner.lock().await;
@@ -2859,13 +3167,7 @@ pub async fn stop_active_process(app: &AppHandle, runner: &SharedRunner) -> Resu
         return Ok(());
     };
 
-    #[cfg(windows)]
-    {
-        let mut kill = Command::new("taskkill");
-        kill.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW);
-        let _ = kill.status().await;
-    }
+    stop_process_tree(pid).await;
 
     let line = ProcessLogLine {
         timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -2890,8 +3192,8 @@ mod tests {
             .parent()
             .unwrap()
             .join("scripts")
-            .join("mock-victory.bat");
-        assert!(stub.is_file(), "mock-victory.bat must exist at {}", stub.display());
+            .join(if cfg!(windows) { "mock-victory.bat" } else { "mock-victory.sh" });
+        assert!(stub.is_file(), "mock stub must exist at {}", stub.display());
 
         // 1. Clean --version call
         let (code, lines) = run_captured(&stub, &["--version".to_owned()], None, &[])
@@ -3250,5 +3552,84 @@ mod tests {
             decide_post_session_doctor_action(false, Some(-1073741510), &clean_report),
             (false, false)
         );
+    }
+
+    #[test]
+    fn wrap_puts_runner_first_and_converts_host_paths() {
+        let umu = crate::wine::ResolvedRunner {
+            program: PathBuf::from("/usr/bin/umu-run"),
+            pre_args: Vec::new(),
+            env: vec![("WINEPREFIX".to_owned(), "/p".to_owned())],
+            kind: crate::wine::RunnerKind::Umu,
+        };
+        let args = vec![
+            "play".to_owned(),
+            "/games/t i tle".to_owned(),
+            "--fps".to_owned(),
+            "60".to_owned(),
+        ];
+        let wrapped = wrap_for_wine(&umu, Path::new("/b/MiniXS.exe"), &args, &|s| {
+            s == "/games/t i tle"
+        });
+        assert_eq!(wrapped.program, PathBuf::from("/usr/bin/umu-run"));
+        assert_eq!(
+            wrapped.args,
+            vec![
+                "/b/MiniXS.exe".to_owned(),
+                "play".to_owned(),
+                r"Z:\games\t i tle".to_owned(),
+                "--fps".to_owned(),
+                "60".to_owned(),
+            ]
+        );
+
+        let proton = crate::wine::ResolvedRunner {
+            program: PathBuf::from("/opt/proton/proton"),
+            pre_args: vec!["runinprefix".to_owned()],
+            env: Vec::new(),
+            kind: crate::wine::RunnerKind::Proton,
+        };
+        let wrapped_proton = wrap_for_wine(&proton, Path::new("/b/MiniXS.exe"), &args, &|s| {
+            s == "/games/t i tle"
+        });
+        assert_eq!(wrapped_proton.program, PathBuf::from("/bin/sh"));
+        assert_eq!(
+            wrapped_proton.args[2..5],
+            ["/opt/proton/proton", "runinprefix", "/b/MiniXS.exe"]
+        );
+    }
+
+    #[test]
+    fn convert_path_env_only_touches_path_keys() {
+        let mut env = vec![
+            ("VICTORY_CACHE_DIR".to_owned(), "/c a".to_owned()),
+            ("LARP_HDR".to_owned(), "1".to_owned()),
+            ("VICTORY_DATA_DIR".to_owned(), r"D:\x".to_owned()),
+        ];
+        convert_path_env(&mut env);
+        assert_eq!(
+            env,
+            vec![
+                ("VICTORY_CACHE_DIR".to_owned(), r"Z:\c a".to_owned()),
+                ("LARP_HDR".to_owned(), "1".to_owned()),
+                ("VICTORY_DATA_DIR".to_owned(), r"D:\x".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn pgrp_parsed_with_parens_in_comm() {
+        assert_eq!(
+            parse_proc_stat_pgrp("123 (Mini XS) (x).exe) S 1 4242 4242 0"),
+            Some(4242)
+        );
+        assert_eq!(parse_proc_stat_pgrp("not valid stat"), None);
+    }
+
+    #[test]
+    fn cmdline_matches_wine_argv() {
+        assert!(cmdline_names_minivi(b"/usr/bin/wine\0Z:\\b\\MiniXS.exe\0play\0"));
+        assert!(!cmdline_names_minivi(b"/usr/bin/wine\0notepad.exe\0"));
+        assert!(!cmdline_names_minivi(b""));
     }
 }

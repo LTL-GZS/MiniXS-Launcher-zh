@@ -1,6 +1,11 @@
 import { AlertTriangle, X } from "lucide-react";
 
-import { PreloadProgressBar } from "./PreloadProgressBar";
+import {
+  PreloadProgressBar,
+  ShaderCompileWaitNotice,
+  isShaderWorkActiveInLogs,
+} from "./PreloadProgressBar";
+import { resolveSelectedGpu } from "../utils/memoryEstimate";
 import type {
   CheckStatus,
   HardwareInfo,
@@ -12,12 +17,16 @@ import type {
 } from "../types/launcher";
 
 interface SetupViewProps {
+  isWindows: boolean;
+  victoryHomePath: string;
   hardware: HardwareInfo;
   config: LauncherConfig;
   preflight: PreflightReport;
   processStatus: ProcessStatusPayload;
   preloadProgress: PreloadProgressPayload | null;
   sessionLogs: ProcessLogLine[];
+  sdkRestartNotice?: string | null;
+  onDismissSdkRestartNotice?: () => void;
   gameFolderError: string | null;
   onDismissGameFolderError: () => void;
   onPickTitleDir: () => void;
@@ -49,7 +58,11 @@ function helperLabel(action: string, status: CheckStatus, summary?: string): str
     case "get-dlss":
       return status === "ok" ? "Reinstall" : status === "corrupt" ? "Repair" : "Install DLSS";
     case "get-fsr":
-      return status === "ok" ? "Reinstall" : status === "corrupt" ? "Repair" : "Install FSR 3";
+      return status === "ok"
+        ? "Reinstall"
+        : status === "corrupt"
+        ? "Repair"
+        : "Install FidelityFX SDK";
     case "get-d3d12":
       if (status === "ok") return "Reinstall";
       if (status === "corrupt") return "Repair";
@@ -67,12 +80,16 @@ function helperLabel(action: string, status: CheckStatus, summary?: string): str
 }
 
 export function SetupView({
+  isWindows,
+  victoryHomePath,
   hardware,
   config,
   preflight,
   processStatus,
   preloadProgress,
   sessionLogs,
+  sdkRestartNotice = null,
+  onDismissSdkRestartNotice,
   gameFolderError,
   onDismissGameFolderError,
   onPickTitleDir,
@@ -87,6 +104,7 @@ export function SetupView({
     processStatus.phase === "preloading" ||
     processStatus.phase === "helper_running";
 
+  const selectedGpu = resolveSelectedGpu(hardware, config.launch_settings.gpu_adapter);
   const recentLogs = sessionLogs.slice(-30);
   const titleDirItem = preflight.items.find((i) => i.id === "title_dir");
   const titleDirCorrupt = titleDirItem?.status === "corrupt";
@@ -153,11 +171,12 @@ export function SetupView({
           </button>
         </div>
         <span className="flat-row-sub">
-          Select the root folder containing your Xbox/GDK game files (with{" "}
+          Select the folder containing a clean, unmodified{" "}
+          <span className="mono">game_scarlett_master.exe</span> (with{" "}
           <span className="mono">MicrosoftGame.config</span> and its intact{" "}
-          <span className="mono">data\</span> subfolder) &mdash; NOT{" "}
-          <span className="mono">MiniXS.exe</span> or this launcher. MiniXS builds are downloaded
-          and managed automatically on the Play screen.
+          <span className="mono">data\</span> subfolder) &mdash; picking a parent folder automatically
+          scans up to 2 subfolders deep. Do NOT pick <span className="mono">AmericasLauncher.exe</span>,{" "}
+          <span className="mono">MiniXS.exe</span>, or this launcher.
         </span>
         {titleDirCorrupt && titleDirItem && (
           <div className="game-folder-error" role="alert">
@@ -189,7 +208,7 @@ export function SetupView({
         <div className="section-heading">
           <span>Runtime Dependencies &amp; Cache</span>
           <span className="mono" style={{ fontWeight: 400 }}>
-            %LOCALAPPDATA%\victory
+            {isWindows ? "%LOCALAPPDATA%\\victory" : victoryHomePath}
           </span>
         </div>
 
@@ -246,14 +265,23 @@ export function SetupView({
             </div>
           ))}
 
-          {hardware.gpu.older_rtx && (
+          {selectedGpu.vendor === "nvidia" && (
             <div className="flat-row" style={{ padding: "11px 2px" }}>
               <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-                <span className="dot" style={{ marginTop: 6 }} />
+                <span
+                  className={`dot ${preflight.mfg_unlocker_installed ? "ok" : ""}`}
+                  style={{ marginTop: 6 }}
+                />
                 <div className="flat-row-main">
-                  <span className="flat-row-title">MFG Unlocker (Optional, RTX 20 / 30)</span>
+                  <span className="flat-row-title">MFG Unlocker (Optional, RTX 20 / 30 / 40)</span>
+                  <span className="flat-row-sub" style={{ color: "var(--text-primary)" }}>
+                    {preflight.mfg_unlocker_installed
+                      ? "Installed (MFGUnlocker.dll verified)"
+                      : "Not installed (optional)"}
+                  </span>
                   <span className="flat-row-sub">
-                    Third-party mod unlocking DLSS Frame Gen on RTX 20/30 cards. Toggle via F1 in-game.
+                    Unlocks NVIDIA Streamline Multi-Frame Generation (2x&ndash;4x) on RTX 20/30/40
+                    cards. Enable in Settings &rarr; Frame Generation.
                   </span>
                 </div>
               </div>
@@ -263,16 +291,46 @@ export function SetupView({
                 disabled={isBusy || !preflight.build_valid}
                 onClick={() => onRunHelper("get-mfg")}
               >
-                Install MFG
+                {preflight.mfg_unlocker_installed ? "Reinstall" : "Install MFG"}
               </button>
             </div>
           )}
         </div>
 
+        {sdkRestartNotice && (
+          <div
+            className="notice-strip"
+            role="status"
+            style={{
+              marginTop: 10,
+              justifyContent: "space-between",
+              gap: 10,
+              borderColor: "rgba(34, 197, 94, 0.45)",
+              background: "rgba(34, 197, 94, 0.08)",
+            }}
+          >
+            <span style={{ color: "var(--text-primary)", fontSize: 12.5 }}>
+              <strong>{sdkRestartNotice}</strong>
+            </span>
+            {onDismissSdkRestartNotice && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onDismissSdkRestartNotice}
+                title="Dismiss"
+                aria-label="Dismiss SDK install confirmation"
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="notice-strip" style={{ marginTop: 10 }}>
           <span>
-            <strong>First launch tip:</strong> The very first launch compiles GPU pipelines once
-            (~5&ndash;15 min); every launch after that starts in ~25 seconds.
+            <strong>First launch tip:</strong> The very first launch (or after clearing shader
+            cache) compiles GPU pipelines once (<strong className="shader-wait-accent">5&ndash;30 minutes</strong>);
+            every launch after that starts in ~25 seconds.
           </span>
         </div>
 
@@ -306,6 +364,13 @@ export function SetupView({
               {processStatus.message}
             </span>
           </div>
+          {(preloadProgress?.active ||
+            ((processStatus.phase === "running" || processStatus.phase === "preloading") &&
+              isShaderWorkActiveInLogs(sessionLogs))) && (
+            <div style={{ marginBottom: 8 }}>
+              <ShaderCompileWaitNotice compact />
+            </div>
+          )}
           <div
             className="console-canvas"
             style={{ height: 170, borderRadius: 5, border: "1px solid var(--border)" }}
