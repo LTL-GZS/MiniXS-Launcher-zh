@@ -1260,7 +1260,12 @@
     "MiniXS uses either": "MiniXS 会在两者中选择：",
     "Frame Generation was": "帧生成原为",
     "Resolution was": "分辨率原为",
-    "Upscaler was": "超分原为"
+    "Upscaler was": "超分原为",
+    "Choose Native / Desktop for ultrawide (passes --res native), or 1080p / 900p / 720p.": "超宽屏选「原生 / 桌面」（会传 --res native），或者选 1080p / 900p / 720p。",
+    "Native / Desktop passes --res native so MiniXS detects your primary monitor resolution automatically (e.g. 3440x1440 / 5120x1440) without clamping to 16:9 or 4K.": "「原生 / 桌面」会传 --res native，让 MiniXS 自动识别主显示器分辨率（例如 3440x1440 / 5120x1440），不会强行压成 16:9 或 4K。",
+    "On by default. Uncheck only for troubleshooting mouse input issues to fall back to the window message pump (": "默认开启。只在排查鼠标输入问题时才取消勾选，退回窗口消息泵（",
+    "Requires MiniXS v2.1.2-rc.8+": "需要 MiniXS v2.1.2-rc.8+",
+    "Use dedicated raw-input mouse thread": "使用独立的原始输入鼠标线程"
   },
   "patterns": [
     [
