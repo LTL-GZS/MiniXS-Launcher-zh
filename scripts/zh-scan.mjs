@@ -83,10 +83,32 @@ for (const f of files) {
   for (const m of src.matchAll(/>\s*([A-Z][^<>{}]{2,300}?)\s*</g)) add(m[1]);
 }
 
+// 词典里 keep 数组：故意保留英文的专名 / 键位 / 路径示例，不算漏翻
+const kept = new Set(dict.keep ?? []);
+// 不是界面上给人看的文字：代码片段、CSS 类名列表、SVG 属性
+const NOISE_TEXT = [
+  /^[^\p{L}]*$/u,
+  /=>|\?\?|\?\.|\.\.\.|parseInt|setActiveTab\(|\.replace\(|\.slice\(|\.split\(|join\(|\.length/,
+  /^[A-Z][A-Z0-9_]{1,}=/,
+  /\b(LARP|VICTORY|MINIVI|PROTON)_[A-Z0-9_]*/,
+  /%LOCALAPPDATA%|<[^>]+>/,
+  /^(fill|stroke|strokeWidth|url)\(?=/,
+  /^url\(|^image\/|^```/,
+  /^\$[12]/,
+  /^[a-z][a-z0-9-]*(\s+[a-z][a-z0-9-]*)+$/, // qa-status-pill mono / btn btn-ghost
+  /^(xMidYMid|meet|slice)\b/,
+  /label:|[{}]|^\s*:\s*"/, // 代码片段
+];
+const isNoiseText = (s) => NOISE_TEXT.some((re) => re.test(s));
+
 const missing = [];
 let covered = 0;
+let keptCount = 0;
+let noiseCount = 0;
 for (const [text, where] of found) {
   if (keys.has(text) || patterns.some(([re]) => re.test(text)) || inBlock(text)) covered++;
+  else if (kept.has(text)) keptCount++;
+  else if (isNoiseText(text)) noiseCount++;
   else missing.push({ text, where: [...where] });
 }
 
@@ -94,7 +116,8 @@ const missingSorted = missing.sort((a, b) => a.text.localeCompare(b.text));
 const lines = [
   `扫描时间：${new Date().toLocaleString("zh-CN")}`,
   `源码文件：${files.length} 个`,
-  `候选英文串：${found.size} 条，已汉化 ${covered} 条，未汉化 ${missing.length} 条`,
+  `候选英文串：${found.size} 条，已汉化 ${covered} 条，待翻译 ${missing.length} 条`,
+  `另有故意保留英文 ${keptCount} 条、代码/类名等噪声 ${noiseCount} 条（不算漏翻）`,
   `词典词条：${keys.size} 条，模板：${patterns.length} 条`,
   "",
   "===== 未汉化（把下面每行写成 zh-cn.json 的 \"英文\": \"中文\",）=====",
@@ -113,7 +136,9 @@ if (process.argv.includes("--add") && missing.length) {
   console.log(`已把 ${missing.length} 条待翻译键写入 zh-cn.json（值为空，填上中文即可生效）`);
 }
 
-console.log(`候选英文串 ${found.size} 条 | 已汉化 ${covered} 条 | 未汉化 ${missing.length} 条`);
+console.log(
+  `候选英文串 ${found.size} 条 | 已汉化 ${covered} 条 | 待翻译 ${missing.length} 条 | 保留英文 ${keptCount} 条 | 噪声 ${noiseCount} 条`
+);
 console.log(`未汉化清单已写入：未翻译清单.txt`);
 if (missing.length) {
   console.log("\n未汉化示例：");
