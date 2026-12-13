@@ -46,6 +46,13 @@ interface SettingsViewProps {
   onToggleAutoUpdateLauncher: (enabled: boolean) => void;
   hidePrereleaseWarning: boolean;
   onToggleHidePrereleaseWarning: (hide: boolean) => void;
+  includePrereleases?: boolean;
+  onToggleIncludePrereleases?: (enabled: boolean) => void;
+  dataRootDir?: string | null;
+  portableMode?: boolean;
+  launcherDataDir?: string | null;
+  onPickDataRootDir?: () => void;
+  onClearDataRootDir?: () => void;
   autoSendReports: boolean;
   reportEndpointUrl: string | null;
   onUpdateReportPreferences: (autoSend: boolean, endpointUrl: string | null) => void;
@@ -168,7 +175,12 @@ function versionSupportsXessFg(version: string | null): boolean {
   return false;
 }
 
-function versionSupportsV212Features(version: string | null): boolean {
+function versionSupportsSemverAtLeast(
+  version: string | null,
+  minMajor: number,
+  minMinor: number,
+  minPatch: number
+): boolean {
   const raw = (version ?? "").trim().toLowerCase();
   if (!raw || raw === "local" || raw.startsWith("source") || raw === "dev") return true;
   const numericHead = raw.replace(/^v/, "").split(/[-+]/)[0] ?? "";
@@ -180,9 +192,21 @@ function versionSupportsV212Features(version: string | null): boolean {
   const minor = parts[1];
   const patch = Number.isFinite(parts[2]) ? parts[2] : 0;
   if (major >= 2000) return false; // Legacy CalVer v1 / early v2 builds
-  if (major !== 2) return major > 2;
-  if (minor !== 1) return minor > 1;
-  return patch >= 2;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
+
+function versionSupportsV212Features(version: string | null): boolean {
+  return versionSupportsSemverAtLeast(version, 2, 1, 2);
+}
+
+function versionSupportsV213Features(version: string | null): boolean {
+  return versionSupportsSemverAtLeast(version, 2, 1, 3);
+}
+
+function versionSupportsV220Features(version: string | null): boolean {
+  return versionSupportsSemverAtLeast(version, 2, 2, 0);
 }
 
 function versionSupportsF10TwoWaySync(version: string | null): boolean {
@@ -272,6 +296,13 @@ export function SettingsView({
   onToggleAutoUpdateLauncher,
   hidePrereleaseWarning,
   onToggleHidePrereleaseWarning,
+  includePrereleases = false,
+  onToggleIncludePrereleases,
+  dataRootDir = null,
+  portableMode = false,
+  launcherDataDir = null,
+  onPickDataRootDir,
+  onClearDataRootDir,
   autoSendReports,
   reportEndpointUrl,
   onUpdateReportPreferences,
@@ -398,7 +429,14 @@ export function SettingsView({
 
   const isV2Build = Boolean(activeBuildIsV2) || isMiniViV2VersionTag(activeBuildVersion);
   const supportsV212 = isV2Build && versionSupportsV212Features(activeBuildVersion);
+  const supportsV213 = isV2Build && versionSupportsV213Features(activeBuildVersion);
+  const supportsV220 = isV2Build && versionSupportsV220Features(activeBuildVersion);
   const supportsF10Sync = isV2Build && versionSupportsF10TwoWaySync(activeBuildVersion);
+  const effectiveDisplayMode: "windowed" | "borderless" | "fullscreen" = (() => {
+    const raw = (settings.display_mode ?? "").trim().toLowerCase();
+    if (raw === "windowed" || raw === "borderless" || raw === "fullscreen") return raw;
+    return settings.fullscreen ? "borderless" : "windowed";
+  })();
 
   const effectiveDefaultCacheDir = (() => {
     if (isV2Build && /[\\/]victory[\\/]cache$/i.test(defaultCacheDir)) {
@@ -473,7 +511,9 @@ export function SettingsView({
     (effectiveDlssFgBackend !== "auto" ? 1 : 0) +
     (effectiveFsrVersion !== "auto" ? 1 : 0) +
     (effectiveFsrFgVersion !== "auto" ? 1 : 0) +
-    (!reflexSleepEnabled ? 1 : 0);
+    (!reflexSleepEnabled ? 1 : 0) +
+    (settings.vram_override_gb != null && settings.vram_override_gb > 0 ? 1 : 0) +
+    (settings.stream_budget_mb != null && settings.stream_budget_mb > 0 ? 1 : 0);
 
   const isPortWatchLab =
     activeProfileId === "portwatch-lab" || activeProfileId === "portwatch-lab-rt";
@@ -501,12 +541,20 @@ export function SettingsView({
       } else {
         parts.push(isV2Build ? `--set ${prefix}HW_RT=0 --set LARP_HW_RT=0` : `--set ${prefix}HW_RT=0`);
       }
-      if (settings.fullscreen) {
+      if (effectiveDisplayMode === "fullscreen") {
+        parts.push(
+          isV2Build
+            ? `--set ${prefix}FULLSCREEN=1 --set LARP_DISPLAY_MODE=${supportsV220 ? "fullscreen" : "borderless"}`
+            : `--set ${prefix}FULLSCREEN=1`
+        );
+      } else if (effectiveDisplayMode === "borderless") {
         parts.push(
           isV2Build
             ? `--set ${prefix}FULLSCREEN=1 --set LARP_DISPLAY_MODE=borderless`
             : `--set ${prefix}FULLSCREEN=1`
         );
+      } else if (supportsV220 && (settings.display_mode ?? "").toLowerCase() === "windowed") {
+        parts.push("--set LARP_DISPLAY_MODE=windowed");
       }
       parts.push(
         isV2Build
@@ -607,14 +655,48 @@ export function SettingsView({
     } else {
       parts.push(isV2Build ? `--set ${prefix}HW_RT=0 --set LARP_HW_RT=0` : `--set ${prefix}HW_RT=0`);
     }
-    if (settings.fullscreen) {
+    if (effectiveDisplayMode === "fullscreen") {
       parts.push(
-        isV2Build
+        isV2Build && !hasActiveExtraVar("LARP_DISPLAY_MODE")
+          ? `--set ${prefix}FULLSCREEN=1 --set LARP_DISPLAY_MODE=${supportsV220 ? "fullscreen" : "borderless"}`
+          : `--set ${prefix}FULLSCREEN=1`
+      );
+    } else if (effectiveDisplayMode === "borderless") {
+      parts.push(
+        isV2Build && !hasActiveExtraVar("LARP_DISPLAY_MODE")
           ? `--set ${prefix}FULLSCREEN=1 --set LARP_DISPLAY_MODE=borderless`
           : `--set ${prefix}FULLSCREEN=1`
       );
+    } else if (
+      supportsV220 &&
+      (settings.display_mode ?? "").toLowerCase() === "windowed" &&
+      !hasActiveExtraVar("LARP_DISPLAY_MODE")
+    ) {
+      parts.push("--set LARP_DISPLAY_MODE=windowed");
     }
-    if (isV2Build && settings.hdr) parts.push("--set LARP_HDR=1");
+    if (isV2Build && settings.hdr) {
+      parts.push("--set LARP_HDR=1");
+      if (
+        supportsV213 &&
+        settings.hdr_hud_nits != null &&
+        settings.hdr_hud_nits > 0 &&
+        !hasActiveExtraVar("LARP_HDR_HUD_NITS")
+      ) {
+        parts.push(`--set LARP_HDR_HUD_NITS=${Math.max(80, Math.min(1000, settings.hdr_hud_nits))}`);
+      }
+    }
+    if (supportsV213) {
+      const cpuCores = (settings.cpu_cores ?? "auto").trim().toLowerCase();
+      if ((cpuCores === "ccd0" || cpuCores === "all") && !hasActiveExtraVar("LARP_CORES")) {
+        parts.push(`--set LARP_CORES=${cpuCores}`);
+      }
+      if (settings.cpu_cores_bg != null && !hasActiveExtraVar("LARP_CORES_BG")) {
+        parts.push(`--set LARP_CORES_BG=${settings.cpu_cores_bg ? "1" : "0"}`);
+      }
+    }
+    if (supportsV220 && settings.lds_meet_all && !hasActiveExtraVar("LARP_LDS_MEET_ALL")) {
+      parts.push("--set LARP_LDS_MEET_ALL=1");
+    }
     const preloadThreads = (settings.preload_threads ?? "auto").trim().toLowerCase();
     if (
       isV2Build &&
@@ -736,8 +818,11 @@ export function SettingsView({
   const isPortWatchRt = activeProfileId === "portwatch-lab-rt";
   const settingsDifferFromActiveProfile = activeProfile
     ? isPortWatchLab
-      ? JSON.stringify({ ...activeProfile.settings, fullscreen: settings.fullscreen }) !==
-        JSON.stringify(settings)
+      ? JSON.stringify({
+          ...activeProfile.settings,
+          fullscreen: settings.fullscreen,
+          display_mode: settings.display_mode,
+        }) !== JSON.stringify(settings)
       : JSON.stringify(activeProfile.settings) !== JSON.stringify(settings)
     : false;
   const effectiveUpdateTargetId = customProfiles.some((p) => p.id === updateTargetId)
@@ -1537,21 +1622,41 @@ export function SettingsView({
         <div className="flat-list">
           <div className="flat-row">
             <div className="flat-row-main">
-              <span className="flat-row-title">Fullscreen</span>
+              <span
+                className="flat-row-title"
+                style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
+              >
+                <span>Display Mode</span>
+                {isV2Build && !supportsV220 && (
+                  <span className="muted-pill">Exclusive fullscreen · v2.2.0+</span>
+                )}
+              </span>
               <span className="flat-row-sub">
                 {isPortWatchLab
-                  ? "Launch in borderless fullscreen instead of windowed mode. Unlocked on PortWatch Lab presets — use Windowed on 21:9 / 32:9 ultrawide monitors to avoid 16:9 stretching."
-                  : "Launch in fullscreen instead of windowed mode."}
+                  ? "Unlocked on PortWatch Lab presets — use Windowed on 21:9 / 32:9 ultrawide monitors to avoid 16:9 stretching."
+                  : supportsV220
+                  ? "Choose Windowed, Borderless Windowed, or Fullscreen (LARP_DISPLAY_MODE, syncs with F10)."
+                  : "Windowed or Borderless Fullscreen (true Fullscreen vs Borderless activates on MiniXS v2.2.0+)."}
               </span>
             </div>
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={settings.fullscreen}
-                onChange={(e) => patch({ fullscreen: e.target.checked })}
-              />
-              <span className="switch-track"><span className="switch-thumb" /></span>
-            </label>
+            <select
+              aria-label="Display mode"
+              className="select"
+              value={effectiveDisplayMode}
+              onChange={(e) => {
+                const mode = e.target.value as "windowed" | "borderless" | "fullscreen";
+                patch({
+                  display_mode: mode,
+                  fullscreen: mode !== "windowed",
+                });
+              }}
+            >
+              <option value="windowed">Windowed</option>
+              <option value="borderless">Borderless Windowed</option>
+              <option value="fullscreen">
+                {supportsV220 ? "Fullscreen" : "Fullscreen (Borderless on <v2.2.0)"}
+              </option>
+            </select>
           </div>
 
           {isV2Build && (
@@ -1570,6 +1675,48 @@ export function SettingsView({
                 />
                 <span className="switch-track"><span className="switch-thumb" /></span>
               </label>
+            </div>
+          )}
+
+          {isV2Build && settings.hdr && (
+            <div className="flat-row">
+              <div className="flat-row-main">
+                <span
+                  className="flat-row-title"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
+                >
+                  <span>HDR HUD Paper-White (nits)</span>
+                  {!supportsV213 && <span className="muted-pill">v2.1.3+</span>}
+                </span>
+                <span className="flat-row-sub">
+                  Optional UI/HUD brightness target in HDR mode (<span className="mono">LARP_HDR_HUD_NITS</span>, syncs with F10). Leave on Default unless menus look too bright or dim.
+                </span>
+              </div>
+              <select
+                aria-label="HDR HUD paper-white brightness"
+                className="select"
+                disabled={!supportsV213}
+                title={!supportsV213 ? "Requires MiniXS v2.1.3-rc.1+" : undefined}
+                value={settings.hdr_hud_nits != null ? String(settings.hdr_hud_nits) : "default"}
+                onChange={(e) =>
+                  patch({
+                    hdr_hud_nits:
+                      e.target.value === "default" ? null : Number.parseInt(e.target.value, 10),
+                  })
+                }
+              >
+                <option value="default">Default (Engine)</option>
+                <option value="100">100 nits</option>
+                <option value="150">150 nits</option>
+                <option value="200">200 nits</option>
+                <option value="250">250 nits</option>
+                <option value="300">300 nits</option>
+                <option value="400">400 nits</option>
+                <option value="500">500 nits</option>
+                <option value="600">600 nits</option>
+                <option value="800">800 nits</option>
+                <option value="1000">1000 nits</option>
+              </select>
             </div>
           )}
 
@@ -1881,6 +2028,92 @@ export function SettingsView({
                     </label>
                   </div>
 
+                  {/* Manual VRAM Override (APU / iGPU fix, e.g. Radeon 780M reporting 2 GiB on Linux) */}
+                  <div className="flat-row">
+                    <div className="flat-row-main">
+                      <span className="flat-row-title">Manual VRAM Override (APU / iGPU)</span>
+                      <span className="flat-row-sub">
+                        Auto by default ({hardware.gpu.name}:{" "}
+                        <span className="mono">{hardware.gpu.vram_gb_label}</span> detected). Override
+                        if an APU/iGPU reports less VRAM than allocated in BIOS (e.g. 2 GiB vs 16 GiB)
+                        so Auto-Tune, VRAM bars, and warnings reflect your real pool.
+                      </span>
+                    </div>
+                    <select
+                      aria-label="Manual VRAM override in GB"
+                      className="select mono"
+                      value={settings.vram_override_gb != null ? String(settings.vram_override_gb) : "auto"}
+                      onChange={(e) =>
+                        patch({
+                          vram_override_gb:
+                            e.target.value === "auto"
+                              ? null
+                              : Number.parseInt(e.target.value, 10),
+                        })
+                      }
+                    >
+                      <option value="auto">Auto ({hardware.gpu.vram_gb_label})</option>
+                      {[4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64].map((gb) => (
+                        <option key={gb} value={String(gb)}>
+                          {gb} GB (Manual)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Manual Stream Budget Override (`--stream-budget <MB>`) */}
+                  {isV2Build && (
+                    <div className="flat-row">
+                      <div className="flat-row-main">
+                        <span className="flat-row-title">
+                          Manual Stream Budget Override (<span className="mono">--stream-budget</span>)
+                        </span>
+                        <span className="flat-row-sub">
+                          {settings.stream_budget_mb
+                            ? `Manual override (--stream-budget ${settings.stream_budget_mb}). Click Auto to let MiniXS v2.1+ DXGI Smart Memory manage VRAM dynamically.`
+                            : "Auto (Recommended) — lets MiniXS v2.1+ DXGI Auto Stream Budget tune VRAM dynamically, or enter an explicit MiB cap for APU/custom tuning."}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className={!settings.stream_budget_mb ? "btn btn-primary" : "btn"}
+                          style={{ height: 30, padding: "0 11px", fontSize: 12 }}
+                          onClick={() => patch({ stream_budget_mb: null })}
+                        >
+                          Auto
+                        </button>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                          <input
+                            type="number"
+                            className="input mono"
+                            style={{ width: 90, textAlign: "right" }}
+                            min={512}
+                            max={16384}
+                            step={100}
+                            placeholder="Auto"
+                            aria-label="Manual stream budget in MB"
+                            value={settings.stream_budget_mb ?? ""}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              if (!raw) {
+                                patch({ stream_budget_mb: null });
+                                return;
+                              }
+                              const parsed = Number.parseInt(raw, 10);
+                              if (Number.isFinite(parsed) && parsed > 0) {
+                                patch({ stream_budget_mb: Math.min(16384, parsed) });
+                              }
+                            }}
+                          />
+                          <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            MB
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Camera Field of View Overrides (MiniXS v2.1.2-rc.7+, live-editable in F10) */}
                   {(
                     [
@@ -2052,6 +2285,43 @@ export function SettingsView({
                 <span>Manage Saves</span>
                 <ArrowRight size={13} />
               </button>
+            </div>
+          )}
+
+          {onPickDataRootDir && (
+            <div className="flat-row" style={{ alignItems: "flex-start" }}>
+              <div className="flat-row-main">
+                <span
+                  className="flat-row-title"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
+                >
+                  <span>Unified Data &amp; Cache Root Directory</span>
+                  {portableMode && <span className="muted-pill">Portable Mode Active</span>}
+                </span>
+                <span className="flat-row-sub">
+                  Optional single folder to centralize persistent saves (<span className="mono">data\</span>),
+                  shader/pipeline cache (<span className="mono">cache\</span>), and logs (<span className="mono">logs\</span>)
+                  via <span className="mono">LARP_DATA_DIR</span> &amp; <span className="mono">LARP_CACHE_DIR</span>{" "}
+                  (keeps cache separate from saves; per-profile overrides and explicit env vars still take priority).
+                </span>
+                <span className="flat-row-sub mono" style={{ marginTop: 2 }}>
+                  {dataRootDir
+                    ? `${dataRootDir} (custom unified root)`
+                    : portableMode && launcherDataDir
+                    ? `${launcherDataDir} (Portable Mode — portable.txt / --portable)`
+                    : "System default (%LOCALAPPDATA%\\larp & %LOCALAPPDATA%\\victory)"}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0, flexWrap: "wrap" }}>
+                <button type="button" className="btn" onClick={onPickDataRootDir}>
+                  Choose Root
+                </button>
+                {dataRootDir && onClearDataRootDir && (
+                  <button type="button" className="btn" onClick={onClearDataRootDir}>
+                    Reset
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -2374,7 +2644,7 @@ export function SettingsView({
                 <div className="flat-row-main">
                   <span className="flat-row-title">Preload Shaders Before Launch</span>
                   <span className="flat-row-sub">
-                    Passes <span className="mono">--preload</span> directly to the runtime on every launch (not needed when Auto-Warm Shaders on New Builds above is enabled).
+                    Runs a <span className="mono">--preload</span> pass before every launch (the runtime warms its cached pipelines and exits), then starts the game. Not needed when Auto-Warm Shaders on New Builds above is enabled.
                   </span>
                 </div>
                 <label className="switch">
@@ -2405,6 +2675,33 @@ export function SettingsView({
               <span className="switch-track"><span className="switch-thumb" /></span>
             </label>
           </div>
+
+          {onToggleIncludePrereleases && (
+            <div className="flat-row">
+              <div className="flat-row-main">
+                <span
+                  className="flat-row-title"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
+                >
+                  <span>Include Pre-Release / RC Builds</span>
+                  <span className="muted-pill">Experimental / Testing</span>
+                </span>
+                <span className="flat-row-sub">
+                  Opt-in testing channel. Shows MiniXS release candidates and preview builds (e.g.{" "}
+                  <span className="mono">v2.2.0-rc.3</span>) directly in the Updates &amp; Builds
+                  picker. Stable builds remain recommended for everyday play.
+                </span>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={includePrereleases}
+                  onChange={(e) => onToggleIncludePrereleases(e.target.checked)}
+                />
+                <span className="switch-track"><span className="switch-thumb" /></span>
+              </label>
+            </div>
+          )}
 
           {dismissedBannersCount > 0 && onResetDismissedBanners && (
             <div className="flat-row">
@@ -2907,6 +3204,103 @@ export function SettingsView({
                   <option value="max">Max (32+ GB RAM)</option>
                 </select>
               </div>
+
+              {isV2Build && (
+                <div className="flat-row">
+                  <div className="flat-row-main">
+                    <span className="flat-row-title" style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <span>CPU Core Placement (<span className="mono">LARP_CORES</span>)</span>
+                      <span className="muted-pill">v2.1.3-rc.1+</span>
+                    </span>
+                    <span className="flat-row-sub">
+                      Control CPU affinity on dual-CCD Ryzen X3D or hybrid CPUs. Leave on Auto unless testing <span className="mono">ccd0</span> pinning or <span className="mono">all</span> cores.
+                    </span>
+                  </div>
+                  <select
+                    aria-label="CPU core placement"
+                    className="select"
+                    disabled={!supportsV213}
+                    title={!supportsV213 ? "Requires MiniXS v2.1.3-rc.1+" : undefined}
+                    value={
+                      settings.cpu_cores === "ccd0" || settings.cpu_cores === "all"
+                        ? settings.cpu_cores
+                        : "auto"
+                    }
+                    onChange={(e) => patch({ cpu_cores: e.target.value })}
+                  >
+                    <option value="auto">Auto (Default)</option>
+                    <option value="ccd0">CCD0 Only (ccd0)</option>
+                    <option value="all">All Cores (all)</option>
+                  </select>
+                </div>
+              )}
+
+              {isV2Build && (
+                <div className="flat-row">
+                  <div className="flat-row-main">
+                    <span className="flat-row-title" style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <span>Background Core Offload (<span className="mono">LARP_CORES_BG</span>)</span>
+                      <span className="muted-pill">v2.1.3-rc.1+</span>
+                    </span>
+                    <span className="flat-row-sub">
+                      Offload overflow background threads onto Intel E-cores or Ryzen CCD1.
+                    </span>
+                  </div>
+                  <select
+                    aria-label="Background core offload"
+                    className="select"
+                    disabled={!supportsV213}
+                    title={!supportsV213 ? "Requires MiniXS v2.1.3-rc.1+" : undefined}
+                    value={
+                      settings.cpu_cores_bg === true
+                        ? "on"
+                        : settings.cpu_cores_bg === false
+                        ? "off"
+                        : "auto"
+                    }
+                    onChange={(e) =>
+                      patch({
+                        cpu_cores_bg:
+                          e.target.value === "on"
+                            ? true
+                            : e.target.value === "off"
+                            ? false
+                            : null,
+                      })
+                    }
+                  >
+                    <option value="auto">Auto (Default)</option>
+                    <option value="on">On (1)</option>
+                    <option value="off">Off (0)</option>
+                  </select>
+                </div>
+              )}
+
+              {isV2Build && (
+                <div className="flat-row">
+                  <div className="flat-row-main">
+                    <span className="flat-row-title" style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <span>Wave64 LDS Compatibility (<span className="mono">LARP_LDS_MEET_ALL</span>)</span>
+                      <span className="muted-pill">v2.2.0-rc.1+</span>
+                    </span>
+                    <span className="flat-row-sub">
+                      Troubleshooting toggle for NVIDIA Hardware RT dark-area glow artifacts. Leave off unless needed.
+                    </span>
+                  </div>
+                  <label
+                    className="switch"
+                    title={!supportsV220 ? "Requires MiniXS v2.2.0-rc.1+" : undefined}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={!supportsV220}
+                      checked={Boolean(settings.lds_meet_all)}
+                      onChange={(e) => patch({ lds_meet_all: e.target.checked })}
+                    />
+                    <span className="switch-track"><span className="switch-thumb" /></span>
+                  </label>
+                </div>
+              )}
 
               {isV2Build && (
                 <div className="flat-row">

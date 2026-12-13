@@ -56,6 +56,10 @@ pub struct HostContext {
     pub gpu_vram_mb: u64,
     pub gpu_vendor: String,
     pub commit_available_gb: Option<f64>,
+    #[serde(default)]
+    pub cpu_name: String,
+    #[serde(default)]
+    pub cpu_logical_cores: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -136,8 +140,8 @@ pub fn query_free_disk_space_gb(_path: &Path) -> Option<f64> {
     None
 }
 
-/// Resolves the active cache directory for the current config (honoring custom `cache_dir` override
-/// or `%LOCALAPPDATA%\larp\cache` on MiniXS v2.0+).
+/// Resolves the active cache directory for the current config (honoring custom `cache_dir` override,
+/// unified global `data_root_dir` / Portable Mode, or `%LOCALAPPDATA%\larp\cache` on MiniXS v2.0+).
 pub fn resolve_active_cache_dir(cfg: &LauncherConfig) -> PathBuf {
     if let Some(custom) = cfg
         .launch_settings
@@ -147,6 +151,9 @@ pub fn resolve_active_cache_dir(cfg: &LauncherConfig) -> PathBuf {
         .filter(|s| !s.is_empty())
     {
         return PathBuf::from(custom);
+    }
+    if let Some(root) = crate::config::resolve_global_data_root(cfg.data_root_dir.as_deref()) {
+        return root.join("cache");
     }
     let is_v2 = cfg
         .active_build()
@@ -169,6 +176,8 @@ pub fn build_live_host_context(hw: &HardwareInfo, cache_dir: &Path) -> HostConte
         gpu_vram_mb: hw.gpu.vram_mb,
         gpu_vendor: vendor.to_owned(),
         commit_available_gb: query_windows_commit_headroom().map(|c| c.available_gb()),
+        cpu_name: hw.cpu_name.clone(),
+        cpu_logical_cores: hw.cpu_logical_cores,
     }
 }
 
@@ -295,6 +304,7 @@ fn rule_priority(code: &str) -> u16 {
         "MXS-101" => 10,
         "MXS-103" => 15,
         "MXS-104" => 18,
+        "MXS-105" => 19,
         "MXS-102" => 20,
         "MXS-201" => 30,
         "MXS-202" => 40,
@@ -306,6 +316,7 @@ fn rule_priority(code: &str) -> u16 {
         "MXS-402" => 90,
         "MXS-502" => 92,
         "MXS-501" => 100,
+        "MXS-204" => 105, // Advisory warning (never masks real crashes, surfaces on clean/stutter diagnostics)
         _ => 95, // Unknown future [MXS-XXX] tag beats generic MXS-501 fallback
     }
 }
@@ -453,6 +464,14 @@ pub fn diagnose_log_content(
             Some("Process exited with Windows code -1073741515 (0xC0000135 STATUS_DLL_NOT_FOUND)."),
         );
     }
+    if exit_code == Some(126) {
+        add_match(
+            &mut matches,
+            "MXS-105",
+            "error",
+            Some("Process exited with code 126 (Permission denied / binary not executable)."),
+        );
+    }
 
     let mut saw_opening_session_log_in: Option<String> = None;
     let mut saw_os_error_183: Option<String> = None;
@@ -545,6 +564,17 @@ pub fn diagnose_log_content(
             || lower.contains("fault");
         if has_driver_dll && (has_crash_marker || abnormal_exit) {
             add_match(&mut matches, "MXS-203", "error", Some(line));
+        }
+
+        // MXS-105: Linux/Unix Permission Denied / Execute Bit Missing / noexec mount (Exit 126)
+        if lower.contains("permission denied")
+            || lower.contains("cannot execute binary file")
+            || lower.contains("exit code 126")
+            || lower.contains("exited with code 126")
+            || lower.contains("mounted noexec")
+            || lower.contains("(noexec)")
+        {
+            add_match(&mut matches, "MXS-105", "error", Some(line));
         }
 
         // MXS-104: Antivirus / Windows Permissions / Missing System DLL
@@ -710,6 +740,18 @@ pub fn diagnose_log_content(
         }
     }
 
+    // Live host diagnostic: Ryzen X3D CPU with SMT disabled / motherboard "X3D Gaming Mode"
+    // (causes 4-6 s submit stalls; added AFTER abnormal-exit fallback so it never masks real crashes)
+    if let Some(x3d) =
+        crate::hardware::detect_x3d_smt_disabled(&host.cpu_name, host.cpu_logical_cores)
+    {
+        let note = format!(
+            "Detected {} with only {} logical threads (expected {} with SMT enabled).",
+            x3d.cpu_name, x3d.logical_cores, x3d.expected_threads
+        );
+        add_match(&mut matches, "MXS-204", "warning", Some(&note));
+    }
+
     matches.sort_by_key(|m| m.priority);
 
     let generated_at = chrono::Utc::now().to_rfc3339();
@@ -860,6 +902,21 @@ fn build_report_for_code(
             ],
             vec!["open_setup".to_owned(), "send_report".to_owned()],
         ),
+        "MXS-105" => (
+            "Permission Denied / Execute Bit Missing (Exit 126)",
+            "Linux/Proton could not execute MiniXS.exe or the configured runner binary (exit code 126 / Permission denied). This usually happens when the file lacks execute (+x) permissions or is stored on a drive mounted with noexec."
+                .to_owned(),
+            vec![
+                "MiniXS.exe (or the configured Wine / umu-run / Proton binary) is missing execute (+x / 0755) permissions.".to_owned(),
+                "The MiniXS builds folder or game directory is stored on a drive mounted with noexec (common on NTFS, exFAT, FAT32, or some external mounts).".to_owned(),
+            ],
+            vec![
+                "Grant execute permissions on the binary (`chmod +x <path/to/MiniXS.exe>`) — MiniXS Launcher v0.2.19+ sets 0755 automatically on download and launch.".to_owned(),
+                "If your builds folder is on an NTFS/exFAT/FAT32 or noexec partition, move the launcher data/builds folder onto a native Linux filesystem (such as ext4 or btrfs inside $HOME).".to_owned(),
+                "Check Settings -> Linux Runner to confirm your chosen Wine, umu-run, or Proton executable also has +x permission.".to_owned(),
+            ],
+            vec!["open_setup".to_owned(), "send_report".to_owned()],
+        ),
         "MXS-201" => (
             "Out of Video Memory (VRAM)",
             format!(
@@ -931,6 +988,30 @@ fn build_report_for_code(
                 "send_report".to_owned(),
             ],
         ),
+        "MXS-204" => {
+            let cpu_label = if host.cpu_name.trim().is_empty() {
+                "AMD Ryzen X3D"
+            } else {
+                host.cpu_name.trim()
+            };
+            (
+                "Ryzen X3D SMT Disabled / \"X3D Gaming Mode\" Detected",
+                format!(
+                    "{cpu_label} is running with only {} logical threads (SMT appears disabled, commonly caused by motherboard BIOS \"X3D Gaming Mode\" / \"Turbo Game Mode\"). Disabling SMT causes severe 4–6 second submit stalls in MiniXS.",
+                    host.cpu_logical_cores
+                ),
+                vec![
+                    "Motherboard BIOS \"X3D Gaming Mode\" / \"X3D Turbo Mode\" disabled SMT (and on dual-CCD CPUs, disables the second CCD), starving MiniXS worker/submit threads.".to_owned(),
+                    "SMT (Simultaneous Multithreading) was manually turned off in BIOS or Windows msconfig.".to_owned(),
+                ],
+                vec![
+                    "Reboot into BIOS/UEFI, disable \"X3D Gaming Mode\" / \"Turbo Game Mode\", and re-enable SMT (Auto / Enabled).".to_owned(),
+                    "After re-enabling SMT, verify Task Manager shows the full logical processor count (e.g. 16 threads on 7800X3D/9800X3D, 32 threads on 7950X3D/9950X3D).".to_owned(),
+                    "On dual-CCD X3D CPUs (7900X3D/7950X3D/9900X3D/9950X3D), keep SMT enabled and use MiniXS's built-in CPU Core Placement (LARP_CORES=ccd0) in Settings instead of disabling SMT in BIOS.".to_owned(),
+                ],
+                vec!["open_setup".to_owned()],
+            )
+        }
         "MXS-301" => (
             "Missing DLL or Antivirus Quarantine",
             "Windows could not start MiniXS because a required DLL was missing or blocked (0xC0000135 / STATUS_DLL_NOT_FOUND)."
@@ -1316,6 +1397,8 @@ mod tests {
             gpu_vram_mb: 8192,
             gpu_vendor: "nvidia".to_owned(),
             commit_available_gb: Some(12.0),
+            cpu_name: "AMD Ryzen 7 7800X3D".to_owned(),
+            cpu_logical_cores: 16,
         }
     }
 
@@ -1748,5 +1831,70 @@ Caused by:
             .fix_steps
             .iter()
             .any(|s| s.contains("free disk space")));
+    }
+
+    #[test]
+    fn diagnoses_mxs_105_linux_exit_126_and_permission_denied() {
+        // 1. Bare exit code 126 (e.g. umu-run / Proton failing to exec MiniXS.exe)
+        let r1 = diagnose_log_content(
+            "[launcher] Launching MiniXS.exe...\n",
+            "minixs-play-exit126.log",
+            Some(126),
+            Some("v2.1.3-rc.1"),
+            &sample_host(50.0),
+            &sample_sanitize(),
+        );
+        assert_eq!(r1.primary_code, "MXS-105");
+        assert_eq!(r1.severity, "error");
+        assert!(r1.fix_steps.iter().any(|s| s.contains("chmod +x")));
+        assert!(r1.fix_steps.iter().any(|s| s.contains("noexec")));
+
+        // 2. Explicit Permission denied line in log
+        let r2 = diagnose_log_content(
+            "umu-run: /home/alice/.local/share/minixs-launcher/builds/gh-v2.1.3/MiniXS.exe: Permission denied\n",
+            "minixs-play-perm.log",
+            Some(126),
+            Some("v2.1.3-rc.1"),
+            &sample_host(50.0),
+            &sample_sanitize(),
+        );
+        assert_eq!(r2.primary_code, "MXS-105");
+        assert!(r2
+            .evidence_lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("permission denied")));
+    }
+
+    #[test]
+    fn diagnoses_mxs_204_ryzen_x3d_gaming_mode_smt_disabled() {
+        let mut x3d_host = sample_host(80.0);
+        x3d_host.cpu_name = "AMD Ryzen 7 9800X3D 8-Core Processor".to_owned();
+        x3d_host.cpu_logical_cores = 8;
+
+        // Clean log + Ryzen X3D with 8 logical cores -> MXS-204 warning about 4-6s submit stalls
+        let report = diagnose_log_content(
+            "INFO playing normally\n",
+            "minixs-play-x3d.log",
+            Some(0),
+            Some("v2.2.0-rc.3"),
+            &x3d_host,
+            &sample_sanitize(),
+        );
+        assert_eq!(report.primary_code, "MXS-204");
+        assert_eq!(report.severity, "warning");
+        assert!(report.summary.contains("4–6 second submit stalls"));
+        assert!(report.fix_steps.iter().any(|s| s.contains("re-enable SMT")));
+
+        // Real crash (MXS-201) stays primary while MXS-204 is recorded as secondary
+        let crash = diagnose_log_content(
+            "ERROR DXGI E_OUTOFMEMORY 0x8007000E\n",
+            "minixs-play-x3d-oom.log",
+            Some(1),
+            Some("v2.2.0-rc.3"),
+            &x3d_host,
+            &sample_sanitize(),
+        );
+        assert_eq!(crash.primary_code, "MXS-201");
+        assert!(crash.secondary_codes.contains(&"MXS-204".to_owned()));
     }
 }

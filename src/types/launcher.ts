@@ -61,7 +61,12 @@ export interface LaunchSettings {
   ray_tracing: boolean;
   ray_tracing_mode?: "off" | "sw" | "hw" | string;
   fullscreen: boolean;
+  display_mode?: "windowed" | "borderless" | "fullscreen" | string;
   hdr?: boolean;
+  hdr_hud_nits?: number | null;
+  cpu_cores?: "auto" | "ccd0" | "all" | string;
+  cpu_cores_bg?: boolean | null;
+  lds_meet_all?: boolean;
   stats_overlay: boolean;
   overlay_mode?: "off" | "full" | "mini" | string;
   overlay_corner?: "tl" | "tr" | "bl" | "br" | string;
@@ -72,6 +77,7 @@ export interface LaunchSettings {
   auto_preload_first_run: boolean;
   preload_threads?: "auto" | "low" | "medium" | "high" | "max" | string;
   stream_budget_mb?: number | null;
+  vram_override_gb?: number | null;
   auto_capture_presentmon: boolean;
   dred_mode: "off" | "light" | "full" | string;
   log_level: "info" | "debug" | "trace" | string;
@@ -216,6 +222,8 @@ export interface LauncherConfig {
   tester_show_name_default?: boolean;
   tester_application_id?: number | null;
   hide_prerelease_warning?: boolean;
+  include_prereleases?: boolean;
+  data_root_dir?: string | null;
   nv_shader_heap_applied_exe?: string | null;
   nv_shader_heap_applied_mb?: number | null;
   share_pipeline_hashes?: boolean | null;
@@ -506,6 +514,8 @@ export interface BootstrapState {
   platform: "windows" | "linux" | string;
   initial_tab: NavTab | null;
   relaunched_after_update: boolean;
+  portable_mode?: boolean;
+  launcher_data_dir?: string;
 }
 
 export interface ClearCacheResult {

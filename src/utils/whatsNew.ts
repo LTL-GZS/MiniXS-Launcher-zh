@@ -187,7 +187,10 @@ export function parseWhatsNewBullets(
 }
 
 export const FALLBACK_LAUNCHER_HIGHLIGHTS: string[] = [
-  "Fixed Ultrawide 'Native / Desktop (Ultrawide safe)' launching at 4K (3840x2160): MiniXS v2.0+ builds now explicitly pass --res native so ultrawide monitors (21:9 / 32:9) resolve their real desktop resolution automatically.",
-  "Linux AMD GPU & vkd3d-proton guards: automatically defaults AMD_VULKAN_ICD=RADV on AMD Linux GPUs when unset, and strips pipeline_library_app_cache from non-user-explicit VKD3D_CONFIG values when LARP_PIPELINE_BLOBS=0 is active.",
-  "Added MiniXS v2.1.2-rc.8 Advanced Troubleshooting toggle for the dedicated raw-input mouse thread (default on; emits LARP_MOUSE_RAW_THREAD=0 only when unchecked) with f10-sync.json support.",
+  "Fixed stuck 'long shader/pipeline caching' warning banner: pre-launch notices now automatically clear as soon as pipeline prewarm completes or the game enters the world (thanks MicroAcinonyx).",
+  "Added Manual VRAM Override (APU/iGPU fix, e.g. Radeon 780M reporting 2 GiB vs 16 GiB BIOS pool) alongside Manual Stream Budget (--stream-budget) under Advanced Graphics (thanks Ragarok & MicroAcinonyx).",
+  "Added Unified Global Data & Cache Root Directory and full Portable Mode routing (passing separate LARP_DATA_DIR and LARP_CACHE_DIR automatically while respecting explicit overrides — thanks laura & ItchyPeachy).",
+  "Preserved user-installed companion SDK DLLs (xess/, dlss/, fsr/, fidelityfx/, dittosr/) and user-tuned settings automatically across MiniXS build updates and switches (thanks wzwei56 & AGx3x2x1).",
+  "Added opt-in 'Include Pre-Release / RC Builds (Experimental)' channel toggle in Settings and Play so testers can pull builds like v2.2.0-rc.3 directly inside the launcher (thanks Dragozool).",
+  "Added MiniXS Doctor (MXS-204) & Setup warning for Ryzen X3D CPUs running with SMT disabled / motherboard 'X3D Gaming Mode' to prevent 4–6 s submit stalls (thanks AlexBrookss).",
 ];
