@@ -292,16 +292,95 @@ fn is_plausible_vram_pair(used_mb: u64, bud_mb: u64) -> bool {
         && used_mb <= bud_mb.saturating_mul(2)
 }
 
-pub(crate) fn extract_vram_pair(line: &str) -> Option<(u64, u64)> {
-    // Structured MiniVI telemetry (`dedicated_mb=... budget_mb=...`)
-    if let Some(c) = vram_telemetry_re().captures(line) {
-        let used_mb = c.get(1)?.as_str().parse::<u64>().ok()?;
-        let bud_mb = c.get(2)?.as_str().parse::<u64>().ok()?;
-        if is_plausible_vram_pair(used_mb, bud_mb) {
-            return Some((used_mb, bud_mb));
-        }
-    }
+/// Rejects streamed-memory / title-budget / auto-stream-budget / texture-queue lines that must
+/// NEVER be mistaken for the GPU's DXGI video memory budget.
+pub(crate) fn is_non_dxgi_budget_line(lower: &str) -> bool {
+    lower.contains("streamed memory")
+        || lower.contains("title_mb")
+        || lower.contains("auto stream budget")
+        || lower.contains("stream budget")
+        || lower.contains("stream_budget")
+        || lower.contains("texture queue")
+}
 
+/// Rejects lines that report streamed-memory / auto-stream-budget targets or adapter card sizes
+/// rather than actual dedicated VRAM currently in use.
+fn is_non_vram_usage_line(lower: &str) -> bool {
+    lower.contains("streamed memory")
+        || lower.contains("title_mb")
+        || lower.contains("auto stream budget")
+        || lower.contains("stream budget")
+        || lower.contains("stream_budget")
+        || lower.contains("host adapters:")
+        || lower.contains("host adapter:")
+        || lower.contains("host device:")
+}
+
+/// Strict MiniXS v2 periodic DXGI video memory snapshot (`host.rs`):
+/// `video memory as the system counts it, periodic: the card's own: budget <N> MB[, in use <M> MB]`
+fn vram_periodic_dxgi_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)video\s+memory\s+as\s+the\s+system\s+counts\s+it,\s*periodic:\s*the\s+card's\s+own:\s*budget\s+(\d+(?:\.\d+)?)\s*(mib|mb|gib|gb)(?:,\s*in\s+use\s+(\d+(?:\.\d+)?)\s*(mib|mb|gib|gb))?\b",
+        )
+        .expect("valid periodic dxgi vram regex")
+    })
+}
+
+/// Strictly extracts `(optional_used_mb, dxgi_budget_mb)` ONLY from periodic DXGI
+/// `video memory as the system counts it, periodic: the card's own: budget <N> MB` lines.
+pub(crate) fn extract_periodic_dxgi_vram(line: &str) -> Option<(Option<u64>, u64)> {
+    let lower = line.to_ascii_lowercase();
+    if is_non_dxgi_budget_line(&lower) {
+        return None;
+    }
+    let c = vram_periodic_dxgi_re().captures(line)?;
+    let bud_f = c.get(1)?.as_str().parse::<f64>().ok()?;
+    let bud_u = c.get(2).map(|m| m.as_str());
+    let bud_mb = to_mb(bud_f, bud_u, None)?;
+    if !(MIN_PLAUSIBLE_VRAM_BUDGET_MB..=MAX_PLAUSIBLE_VRAM_MB).contains(&bud_mb) {
+        return None;
+    }
+    let used_mb = match (c.get(3), c.get(4)) {
+        (Some(uf), uu) => uf
+            .as_str()
+            .parse::<f64>()
+            .ok()
+            .and_then(|v| to_mb(v, uu.map(|m| m.as_str()), bud_u))
+            .filter(|&u| is_plausible_vram_pair(u, bud_mb)),
+        _ => None,
+    };
+    Some((used_mb, bud_mb))
+}
+
+/// Legacy MiniVI v1 structured telemetry line (`victory_gpu::host::telemetry: dedicated_mb=... budget_mb=...`).
+/// Never matches MiniXS v2 (`larp`) logs or streamed-memory / `title_mb` lines.
+pub(crate) fn extract_legacy_v1_telemetry_vram(line: &str) -> Option<(u64, u64)> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("victory_gpu::host::telemetry") || is_non_dxgi_budget_line(&lower) {
+        return None;
+    }
+    let c = vram_telemetry_re().captures(line)?;
+    let used_mb = c.get(1)?.as_str().parse::<u64>().ok()?;
+    let bud_mb = c.get(2)?.as_str().parse::<u64>().ok()?;
+    is_plausible_vram_pair(used_mb, bud_mb).then_some((used_mb, bud_mb))
+}
+
+/// Extracts dedicated VRAM currently in use (MiB) from any supported v1/v2 VRAM snapshot line,
+/// while strictly ignoring adapter-size listings (`host adapter:` / `host device:`) and
+/// streamed-memory / `title_mb` / auto-stream-budget lines.
+pub(crate) fn extract_dedicated_vram_used_mb(line: &str) -> Option<u64> {
+    if let Some((Some(used_mb), _)) = extract_periodic_dxgi_vram(line) {
+        return Some(used_mb);
+    }
+    let lower = line.to_ascii_lowercase();
+    if is_non_vram_usage_line(&lower) {
+        return None;
+    }
+    if let Some((used_mb, _)) = extract_legacy_v1_telemetry_vram(line) {
+        return Some(used_mb);
+    }
     // Patterns where (used, budget) appear in order
     for re in [
         vram_texture_queue_re(),
@@ -317,7 +396,7 @@ pub(crate) fn extract_vram_pair(line: &str) -> Option<(u64, u64)> {
             let used_mb = to_mb(used_f, used_u, bud_u)?;
             let bud_mb = to_mb(bud_f, bud_u, used_u)?;
             if is_plausible_vram_pair(used_mb, bud_mb) {
-                return Some((used_mb, bud_mb));
+                return Some(used_mb);
             }
         }
     }
@@ -331,11 +410,206 @@ pub(crate) fn extract_vram_pair(line: &str) -> Option<(u64, u64)> {
             let used_mb = to_mb(used_f, used_u, bud_u)?;
             let bud_mb = to_mb(bud_f, bud_u, used_u)?;
             if is_plausible_vram_pair(used_mb, bud_mb) {
-                return Some((used_mb, bud_mb));
+                return Some(used_mb);
             }
         }
     }
     None
+}
+
+/// Legacy v1 fallback extractor for `(used_mb, budget_mb)` on old `victory_gpu` / generic logs
+/// that do not emit v2 `video memory as the system counts it, periodic:` lines.
+/// Never matches `larp` / streamed-memory / `title_mb` / auto-stream-budget / texture-queue lines.
+fn extract_legacy_v1_vram_budget_mb(line: &str) -> Option<u64> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("larp_gpu") || is_non_dxgi_budget_line(&lower) {
+        return None;
+    }
+    if let Some((_, bud_mb)) = extract_legacy_v1_telemetry_vram(line) {
+        return Some(bud_mb);
+    }
+    for re in [vram_card_census_re(), vram_slash_re(), vram_before_label_re()] {
+        if let Some(c) = re.captures(line) {
+            let used_f = c.get(1)?.as_str().parse::<f64>().ok()?;
+            let used_u = c.get(2).map(|m| m.as_str());
+            let bud_f = c.get(3)?.as_str().parse::<f64>().ok()?;
+            let bud_u = c.get(4).map(|m| m.as_str());
+            let used_mb = to_mb(used_f, used_u, bud_u)?;
+            let bud_mb = to_mb(bud_f, bud_u, used_u)?;
+            if is_plausible_vram_pair(used_mb, bud_mb) {
+                return Some(bud_mb);
+            }
+        }
+    }
+    None
+}
+
+/// Heuristic for identifying integrated / software GPUs from an adapter name string when an
+/// explicit `integrated=Some(true|false)` field is unavailable.
+pub(crate) fn is_likely_integrated_gpu_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("rtx ")
+        || lower.contains("gtx ")
+        || lower.contains("rx ")
+        || lower.contains("arc a")
+        || lower.contains("arc b")
+    {
+        return false;
+    }
+    lower.contains("radeon(tm) graphics")
+        || lower.contains("radeon graphics")
+        || lower.contains("780m")
+        || lower.contains("680m")
+        || lower.contains("890m")
+        || lower.contains("880m")
+        || lower.contains("vega 8")
+        || lower.contains("vega 7")
+        || lower.contains("uhd graphics")
+        || lower.contains("hd graphics")
+        || lower.contains("iris")
+        || lower.contains("microsoft basic render")
+        || lower.contains("llvmpipe")
+}
+
+/// Extracts `(physical_vram_mb, is_discrete)` for the active GPU adapter from MiniXS startup
+/// adapter/device lines (`host adapters: listed ...`, `host adapter: ...`, `host device: ...`).
+pub(crate) fn extract_log_gpu_physical_vram(log_text: &str) -> Option<(u64, bool)> {
+    static DED_RE: OnceLock<Regex> = OnceLock::new();
+    static AT_RE: OnceLock<Regex> = OnceLock::new();
+    static INTEGRATED_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_RE: OnceLock<Regex> = OnceLock::new();
+
+    let ded_re = DED_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bdedicated_mb\s*=\s*(\d+)\b").expect("valid adapter dedicated_mb regex")
+    });
+    let at_re = AT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bat\s*=\s*(\d+)\b").expect("valid adapter index regex")
+    });
+    let integrated_re = INTEGRATED_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bintegrated\s*=\s*(?:Some\()?(true|false)\)?")
+            .expect("valid adapter integrated regex")
+    });
+    let name_re = NAME_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:adapter|name)\s*=\s*(.+?)\s+(?:vendor|dedicated_mb|luid|why)\s*=")
+            .expect("valid adapter name regex")
+    });
+
+    let mut listed: Vec<(Option<u32>, u64, Option<bool>, String)> = Vec::new();
+    let mut chosen: Option<(Option<u32>, u64, Option<bool>, String)> = None;
+
+    for raw_line in log_text.lines() {
+        let lower = raw_line.to_ascii_lowercase();
+        let is_listed = lower.contains("host adapters:");
+        let is_chosen = lower.contains("host adapter:") || lower.contains("host device:");
+        if !is_listed && !is_chosen {
+            continue;
+        }
+        let Some(ded_mb) = ded_re
+            .captures(raw_line)
+            .and_then(|c| c[1].parse::<u64>().ok())
+            .filter(|&v| (64..=MAX_PLAUSIBLE_VRAM_MB).contains(&v))
+        else {
+            continue;
+        };
+        let at_idx = at_re
+            .captures(raw_line)
+            .and_then(|c| c[1].parse::<u32>().ok());
+        let integrated = integrated_re
+            .captures(raw_line)
+            .map(|c| c[1].eq_ignore_ascii_case("true"));
+        let name = name_re
+            .captures(raw_line)
+            .map(|c| c[1].trim().to_owned())
+            .unwrap_or_default();
+
+        if is_listed {
+            listed.push((at_idx, ded_mb, integrated, name));
+        } else {
+            chosen = Some((at_idx, ded_mb, integrated, name));
+        }
+    }
+
+    let (at_idx, ded_mb, integrated_direct, name) = if let Some(c) = chosen {
+        c
+    } else if listed.len() == 1 {
+        listed.first().cloned()?
+    } else {
+        return None;
+    };
+
+    let integrated_resolved = integrated_direct.or_else(|| {
+        listed
+            .iter()
+            .find(|(l_at, l_mb, _, l_name)| {
+                (at_idx.is_some() && *l_at == at_idx)
+                    || (!name.is_empty() && l_name.eq_ignore_ascii_case(&name))
+                    || *l_mb == ded_mb
+            })
+            .and_then(|(_, _, l_int, _)| *l_int)
+    });
+
+    let is_discrete = match integrated_resolved {
+        Some(true) => false,
+        Some(false) => true,
+        None => !is_likely_integrated_gpu_name(&name),
+    };
+    Some((ded_mb, is_discrete))
+}
+
+pub(crate) fn median_u64_opt(samples: &[u64]) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    let med = if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        ((sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0).round() as u64
+    };
+    Some(med)
+}
+
+/// Filters obvious startup spikes (`< 65%` of physical VRAM on discrete GPUs with `vram_gb >= 6`)
+/// from DXGI budget samples and computes the median steady-state DXGI budget.
+///
+/// Returns `(steady_state_median_mb, discard_below_mb)`. Any sample strictly below
+/// `discard_below_mb` should also be omitted from time-series charts.
+pub(crate) fn resolve_steady_state_dxgi_budget(
+    samples: &[u64],
+    physical_vram_mb: Option<u64>,
+    is_discrete: bool,
+) -> (Option<u64>, Option<u64>) {
+    if samples.is_empty() {
+        return (None, None);
+    }
+
+    let floor_mb = physical_vram_mb.and_then(|phys_mb| {
+        let vram_gb = ((phys_mb as f64) / 1024.0).round() as u64;
+        if is_discrete && vram_gb >= 6 {
+            Some((phys_mb as f64 * 0.65).floor() as u64)
+        } else {
+            None
+        }
+    });
+
+    if let Some(floor) = floor_mb {
+        let steady: Vec<u64> = samples.iter().copied().filter(|&b| b >= floor).collect();
+        if !steady.is_empty() {
+            return (median_u64_opt(&steady), Some(floor));
+        }
+        // Discard isolated single/brief startup spikes when no sample reached >= 65% of physical
+        // VRAM, while still surfacing sustained multi-minute starvation (>= 3 periodic samples).
+        if samples.len() < 3 {
+            return (None, Some(u64::MAX));
+        }
+    }
+
+    (median_u64_opt(samples), None)
 }
 
 fn extract_timing_ms(re: &Regex, line: &str) -> Option<f64> {
@@ -621,15 +895,27 @@ pub fn parse_log_filename_epoch_secs(path: &Path) -> Option<u64> {
 }
 
 /// Scans log text for plain-English error patterns, in-world FPS windows (skipping
-/// loading/menu lines where `draws < 500`), peak VRAM vs budget, and median
+/// loading/menu lines where `draws < 500`), peak VRAM vs steady-state DXGI budget, and median
 /// `preparing` / `GPU` / `copyback` frame timings.
 pub fn analyze_log(text: &str) -> LogAnalysis {
+    analyze_log_with_gpu_hint(text, None)
+}
+
+/// Like `analyze_log`, with an optional `(physical_vram_mb, is_discrete)` fallback used to
+/// discard `< 65%` startup DXGI budget spikes when the log itself lacks an adapter/device line.
+pub fn analyze_log_with_gpu_hint(
+    text: &str,
+    fallback_gpu: Option<(u64, bool)>,
+) -> LogAnalysis {
     let mut diagnostics: Vec<LogDiagnostic> = Vec::new();
     let mut seen_ids: Vec<&'static str> = Vec::new();
     let mut fps_samples: Vec<f64> = Vec::new();
     let mut legacy_fps_samples: Vec<f64> = Vec::new();
     let mut skipped_low_draw_windows = 0usize;
-    let mut peak_vram: Option<(u64, u64)> = None;
+    let mut peak_vram_mb: Option<u64> = None;
+    let mut periodic_dxgi_budgets: Vec<u64> = Vec::new();
+    let mut legacy_v1_budgets: Vec<u64> = Vec::new();
+    let mut is_larp_v2_log = false;
     let mut preparing_samples: Vec<f64> = Vec::new();
     let mut gpu_samples: Vec<f64> = Vec::new();
     let mut copyback_samples: Vec<f64> = Vec::new();
@@ -675,15 +961,20 @@ pub fn analyze_log(text: &str) -> LogAnalysis {
             warning_count += 1;
         }
 
-        // Peak VRAM vs budget (tracked across all lines)
-        if let Some((used_mb, budget_mb)) = extract_vram_pair(line) {
-            let replace = match peak_vram {
-                Some((prev_used, _)) => used_mb > prev_used,
-                None => true,
-            };
-            if replace {
-                peak_vram = Some((used_mb, budget_mb));
-            }
+        if lower.contains("larp_gpu") || lower.contains("info larp:") {
+            is_larp_v2_log = true;
+        }
+
+        // Peak dedicated VRAM in use (tracked across valid VRAM usage lines)
+        if let Some(used_mb) = extract_dedicated_vram_used_mb(line) {
+            peak_vram_mb = Some(peak_vram_mb.map_or(used_mb, |cur| cur.max(used_mb)));
+        }
+        // Strict DXGI budget: ONLY periodic `video memory as the system counts it, periodic:
+        // the card's own: budget <N> MB` lines on v2 (with legacy v1 fallback only for non-v2 logs).
+        if let Some((_, budget_mb)) = extract_periodic_dxgi_vram(line) {
+            periodic_dxgi_budgets.push(budget_mb);
+        } else if let Some(budget_mb) = extract_legacy_v1_vram_budget_mb(line) {
+            legacy_v1_budgets.push(budget_mb);
         }
 
         // In-world `fps,` windows & frame timings (skip loading/menu lines where draws < 500)
@@ -845,10 +1136,20 @@ pub fn analyze_log(text: &str) -> LogAnalysis {
             (median, Some(avg), Some(min), Some(max))
         };
 
-    let (peak_vram_mb, vram_budget_mb) = match peak_vram {
-        Some((u, b)) => (Some(u), Some(b)),
-        None => (None, None),
+    let gpu_hint = extract_log_gpu_physical_vram(text).or(fallback_gpu);
+    let (phys_vram_mb, is_discrete) = match gpu_hint {
+        Some((mb, disc)) => (Some(mb), disc),
+        None => (None, false),
     };
+    let budget_samples = if !periodic_dxgi_budgets.is_empty() {
+        &periodic_dxgi_budgets[..]
+    } else if !is_larp_v2_log {
+        &legacy_v1_budgets[..]
+    } else {
+        &[]
+    };
+    let (vram_budget_mb, _) =
+        resolve_steady_state_dxgi_budget(budget_samples, phys_vram_mb, is_discrete);
 
     LogAnalysis {
         diagnostics,
@@ -1116,5 +1417,60 @@ stack line 2
         assert!(found.iter().any(|l| l.name == "minixs-play-20261208-120000.log"));
         assert!(found.iter().any(|l| l.name == "larp-play-20261208-115900.log"));
         assert!(found.iter().any(|l| l.name == "minivi-play-20261201-110000.log"));
+    }
+
+    #[test]
+    fn resolve_steady_state_dxgi_budget_discards_startup_spikes_on_discrete_6gb_plus_gpus() {
+        // Discrete 12 GB GPU (RTX 5070): 65% floor = 7947 MB.
+        // Single-sample startup spike < 65% is discarded when alone -> None.
+        assert_eq!(
+            resolve_steady_state_dxgi_budget(&[4915], Some(12227), true),
+            (None, Some(u64::MAX))
+        );
+        // Startup spike < 65% alongside steady samples -> discarded, returns steady median.
+        assert_eq!(
+            resolve_steady_state_dxgi_budget(&[4915, 11380, 11420, 11400], Some(12227), true),
+            (Some(11400), Some(7947))
+        );
+        // Discrete 8 GB GPU: 65% floor = 5188 MB -> 4800 discarded, median of [7040, 7100, 7120] = 7100.
+        assert_eq!(
+            resolve_steady_state_dxgi_budget(&[4800, 7100, 7040, 7120], Some(7982), true),
+            (Some(7100), Some(5188))
+        );
+        // Discrete 4 GB GPU (vram_gb = 4 < 6): 65% filter NOT applied -> keeps all samples.
+        assert_eq!(
+            resolve_steady_state_dxgi_budget(&[2200, 2300, 2250], Some(4096), true),
+            (Some(2250), None)
+        );
+        // Integrated GPU (e.g. APU with 8 GB UMA): 65% filter NOT applied -> keeps all samples.
+        assert_eq!(
+            resolve_steady_state_dxgi_budget(&[3800, 3900, 3850], Some(8192), false),
+            (Some(3850), None)
+        );
+    }
+
+    #[test]
+    fn analyze_log_extracts_dxgi_budget_strictly_from_periodic_lines_on_v2() {
+        let log = "\
+INFO larp_gpu::adapter: host adapters: listed at=0 name=NVIDIA GeForce RTX 5070 vendor=0x10de dedicated_mb=12227 software=false integrated=Some(false)
+INFO larp_gpu::host: host device: D3D12 device made adapter=NVIDIA GeForce RTX 5070 vendor=0x10de dedicated_mb=12227 luid=00000000:000167f5
+INFO larp_gpu::stream: streamed memory: title_mb=3200 budget_mb=4915
+INFO larp_gpu::host: video memory as the system counts it, at start: the card's own: budget 6000 MB, in use 1200 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 5200 MB, in use 4000 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11380 MB, in use 9800 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11420 MB, in use 10956 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11400 MB, in use 10200 MB
+";
+        let a = analyze_log(log);
+        assert_eq!(a.peak_vram_mb, Some(10956));
+        assert_eq!(a.vram_budget_mb, Some(11400));
+
+        // If a v2 log has ONLY streamed memory / title_mb / auto stream budget lines, budget is None
+        let stream_only = "\
+INFO larp_gpu::stream: streamed memory: title_mb=3200 budget_mb=4915
+INFO larp_gpu::stream: auto stream budget: 4915 MB
+";
+        let b = analyze_log(stream_only);
+        assert_eq!(b.vram_budget_mb, None);
     }
 }

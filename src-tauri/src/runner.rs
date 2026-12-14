@@ -2857,7 +2857,7 @@ async fn finalize_finished_play_session(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
-        let metrics = crate::telemetry::collect_session_exit_metrics(
+        let metrics = crate::telemetry::collect_session_exit_metrics_for_hardware(
             &victory_home,
             data_dir_path.as_deref(),
             session.started_at,
@@ -2870,6 +2870,7 @@ async fn finalize_finished_play_session(
                 Some(stderr_tail.as_str())
             },
             finalized_lab_record.as_ref(),
+            Some(&session.hardware),
         );
         if latest_cfg.telemetry_opt_in == Some(true) {
             crate::telemetry::dispatch_game_exit_telemetry(

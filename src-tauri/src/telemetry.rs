@@ -10,8 +10,12 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{build_play_args, LauncherConfig};
 use crate::hardware::{classify_preset_slug, classify_rt_mode, HardwareInfo};
-use crate::lab_runs::{find_session_play_log, parse_run_log, LabRunRecord};
-use crate::logs::{filter_crashes_log_since, find_latest_crashes_log};
+use crate::lab_runs::{
+    find_session_play_log, parse_run_log, parse_run_log_with_gpu_hint, LabRunRecord,
+};
+use crate::logs::{
+    filter_crashes_log_since, find_latest_crashes_log, is_likely_integrated_gpu_name,
+};
 use crate::sanitizer::{
     build_high_signal_log_slice, sanitize_performance_log, sanitize_text, SanitizeContext,
     PERF_LOG_MAX_BYTES, PERF_LOG_MAX_CHARS,
@@ -927,6 +931,30 @@ pub fn collect_session_exit_metrics(
     stderr_tail: Option<&str>,
     lab_run: Option<&LabRunRecord>,
 ) -> SessionExitMetrics {
+    collect_session_exit_metrics_for_hardware(
+        victory_home,
+        data_dir,
+        started_at,
+        ended_at,
+        exit_code,
+        killed_by_user,
+        stderr_tail,
+        lab_run,
+        None,
+    )
+}
+
+pub fn collect_session_exit_metrics_for_hardware(
+    victory_home: &Path,
+    data_dir: Option<&Path>,
+    started_at: u64,
+    ended_at: u64,
+    exit_code: Option<i32>,
+    killed_by_user: bool,
+    stderr_tail: Option<&str>,
+    lab_run: Option<&LabRunRecord>,
+    hardware: Option<&HardwareInfo>,
+) -> SessionExitMetrics {
     let wall_secs = ended_at.saturating_sub(started_at);
 
     let play_log_content: Option<String> = lab_run
@@ -994,7 +1022,11 @@ pub fn collect_session_exit_metrics(
             crash_sig: None,
         }
     } else if let Some(ref content) = play_log_content {
-        let parsed = parse_run_log(content);
+        let fallback_gpu = hardware.and_then(|hw| {
+            (hw.gpu.vram_mb > 0)
+                .then(|| (hw.gpu.vram_mb, !is_likely_integrated_gpu_name(&hw.gpu.name)))
+        });
+        let parsed = parse_run_log_with_gpu_hint(content, fallback_gpu);
         let perf_source = match parsed.performance.source.as_str() {
             "presentmon" | "log" | "none" => parsed.performance.source.clone(),
             _ => "none".to_owned(),
@@ -5022,9 +5054,15 @@ mod tests {
             &log_path,
             "\
 # version=v2026.12.06.04-test.4 console=series-x build=release switches: LARP_HW_RT=0
-INFO larp_gpu::host: the card's own: budget 11400 MB, in use 1420 MB
+INFO larp_gpu::adapter: host adapters: listed at=0 name=NVIDIA GeForce RTX 5070 vendor=0x10de dedicated_mb=12227 software=false integrated=Some(false)
+INFO larp_gpu::host: host device: D3D12 device made adapter=NVIDIA GeForce RTX 5070 vendor=0x10de dedicated_mb=12227 luid=00000000:000167f5
+INFO larp_gpu::stream: streamed memory: title_mb=3200 budget_mb=4915
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 5100 MB, in use 1420 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11380 MB, in use 4200 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11400 MB, in use 5315 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11420 MB, in use 5100 MB
 INFO larp_gpu::host: 17.1 fps, 58.3 ms/frame (11.3 ms preparing: copies 0.0 ms 0.3 MB; 4.9 ms on the GPU; 0.0 ms copying back 0.0 MB), 7620 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; RAM 11903 MB (11.62 GiB), commit 26064 MB (25.45 GiB)
-INFO larp_gpu::host: the texture queue's room: 5315 MB in use - 120 MB free (90.0 % of a budget of 11400 MB): ok
+INFO larp_gpu::host: the texture queue's room: 5315 MB in use - 120 MB free (90.0 % of a budget of 4915 MB): ok
 ",
         )
         .unwrap();

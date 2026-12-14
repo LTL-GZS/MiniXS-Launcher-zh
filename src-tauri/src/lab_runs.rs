@@ -8,7 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{is_minivi_v2_version, launcher_data_dir, LaunchSettings};
 use crate::hardware::{classify_preset_slug, classify_rt_mode, HardwareInfo};
-use crate::logs::{extract_vram_pair, MIN_IN_WORLD_DRAWS};
+use crate::logs::{
+    extract_dedicated_vram_used_mb, extract_legacy_v1_telemetry_vram,
+    extract_log_gpu_physical_vram, extract_periodic_dxgi_vram, is_likely_integrated_gpu_name,
+    median_u64_opt, resolve_steady_state_dxgi_budget, MIN_IN_WORLD_DRAWS,
+};
 use crate::screenshots::{read_png_dimensions, screenshots_dir};
 
 const MAX_STORED_LAB_RUNS: usize = 100;
@@ -301,13 +305,6 @@ fn extract_u64_kv(line: &str, re: &Regex) -> Option<u64> {
     re.captures(line).and_then(|c| c[1].parse::<u64>().ok())
 }
 
-/// `dedicated_mb=` as memory in use: only on a line that also gives `budget_mb=` (v1 telemetry).
-/// v2 writes `dedicated_mb=` for the card's size where it lists adapters and makes the device,
-/// and taking that as use made every run's peak the whole card.
-fn extract_dedicated_in_use_mb(line: &str, dedicated_re: &Regex, budget_re: &Regex) -> Option<u64> {
-    budget_re.is_match(line).then(|| extract_u64_kv(line, dedicated_re)).flatten()
-}
-
 /// Extracts a monotonic timestamp (in seconds) from a log line for aligning PresentMon CSV rows
 /// with the in-world (`draws/frame >= 500`) portion of a session.
 /// Supports ISO-8601 (`2026-12-03T18:10:05.123Z`), wall-clock (`18:10:05.123` / `[18:10:05]`),
@@ -366,14 +363,21 @@ fn extract_line_timestamp_secs(line: &str) -> Option<f64> {
 /// Parses an entire `minivi-play-*.log` into objective performance, memory, stability, header,
 /// in-world timestamp window, and GPU driver metrics.
 pub fn parse_run_log(log_text: &str) -> ParsedRunLog {
+    parse_run_log_with_gpu_hint(log_text, None)
+}
+
+/// Like `parse_run_log`, with an optional `(physical_vram_mb, is_discrete)` fallback used to
+/// discard `< 65%` startup DXGI budget spikes when the log itself lacks an adapter/device line.
+pub fn parse_run_log_with_gpu_hint(
+    log_text: &str,
+    fallback_gpu: Option<(u64, bool)>,
+) -> ParsedRunLog {
     static FPS_RE: OnceLock<Regex> = OnceLock::new();
     static FT_RE: OnceLock<Regex> = OnceLock::new();
     static PREP_RE: OnceLock<Regex> = OnceLock::new();
     static GPU_RE: OnceLock<Regex> = OnceLock::new();
     static COPY_RE: OnceLock<Regex> = OnceLock::new();
     static DRAWS_RE: OnceLock<Regex> = OnceLock::new();
-    static DEDICATED_RE: OnceLock<Regex> = OnceLock::new();
-    static BUDGET_RE: OnceLock<Regex> = OnceLock::new();
     static SHARED_RE: OnceLock<Regex> = OnceLock::new();
     static SHARED_PROSE_OWN_RE: OnceLock<Regex> = OnceLock::new();
     static SHARED_PROSE_USED_RE: OnceLock<Regex> = OnceLock::new();
@@ -404,11 +408,6 @@ pub fn parse_run_log(log_text: &str) -> ParsedRunLog {
         Regex::new(r"(?i)(?:\b(\d+)\s+draws(?:/frame)?\b|\bdraws\s*[:=]\s*(\d+)\b)")
             .expect("valid draws regex")
     });
-    let dedicated_re = DEDICATED_RE.get_or_init(|| {
-        Regex::new(r"(?i)\bdedicated_mb\s*=\s*(\d+)\b").expect("valid dedicated_mb regex")
-    });
-    let budget_re = BUDGET_RE
-        .get_or_init(|| Regex::new(r"(?i)\bbudget_mb\s*=\s*(\d+)\b").expect("valid budget_mb regex"));
     let shared_re = SHARED_RE
         .get_or_init(|| Regex::new(r"(?i)\bshared_mb\s*=\s*(\d+)\b").expect("valid shared_mb regex"));
     let shared_prose_own_re = SHARED_PROSE_OWN_RE.get_or_init(|| {
@@ -458,6 +457,9 @@ pub fn parse_run_log(log_text: &str) -> ParsedRunLog {
     let mut last_log_ts: Option<f64> = None;
     let mut timed_host_events: Vec<(f64, bool)> = Vec::new();
     let mut skipped_menu_windows: usize = 0;
+    let mut periodic_dxgi_budgets: Vec<u64> = Vec::new();
+    let mut legacy_v1_budgets: Vec<u64> = Vec::new();
+    let mut is_larp_v2_log = false;
 
     for raw_line in log_text.lines() {
         let cleaned_owned;
@@ -539,41 +541,29 @@ pub fn parse_run_log(log_text: &str) -> ParsedRunLog {
             }
         }
 
-        // Memory telemetry lines (supports both MiniVI v1 structured key=val lines and
-        // MiniVI v2.0 `larp-gpu` frame-stats RAM/commit + prose video-memory lines).
-        if let Some(ded) = extract_dedicated_in_use_mb(line, dedicated_re, budget_re) {
-            if (16..=262_144).contains(&ded) {
+        // Memory telemetry lines:
+        // - Dedicated VRAM in use: valid v1/v2 VRAM usage lines (never adapter sizes or stream budgets).
+        // - DXGI budget: strictly ONLY `video memory as the system counts it, periodic: the card's
+        //   own: budget <N> MB` lines on v2 (with legacy v1 `victory_gpu::host::telemetry` fallback
+        //   only when no periodic lines exist on non-v2 logs).
+        let line_lower_hint = line.to_ascii_lowercase();
+        if line_lower_hint.contains("larp_gpu") || line_lower_hint.contains("info larp:") {
+            is_larp_v2_log = true;
+        }
+        if let Some(used) = extract_dedicated_vram_used_mb(line) {
+            if (16..=262_144).contains(&used) {
                 parsed.memory.peak_dedicated_vram_mb = Some(
                     parsed
                         .memory
                         .peak_dedicated_vram_mb
-                        .map_or(ded, |cur| cur.max(ded)),
+                        .map_or(used, |cur| cur.max(used)),
                 );
             }
         }
-        if let Some(bud) = extract_u64_kv(line, budget_re) {
-            if (512..=262_144).contains(&bud) {
-                parsed.memory.min_dxgi_budget_mb = Some(
-                    parsed
-                        .memory
-                        .min_dxgi_budget_mb
-                        .map_or(bud, |cur| cur.min(bud)),
-                );
-            }
-        }
-        if let Some((used, bud)) = extract_vram_pair(line) {
-            parsed.memory.peak_dedicated_vram_mb = Some(
-                parsed
-                    .memory
-                    .peak_dedicated_vram_mb
-                    .map_or(used, |cur| cur.max(used)),
-            );
-            parsed.memory.min_dxgi_budget_mb = Some(
-                parsed
-                    .memory
-                    .min_dxgi_budget_mb
-                    .map_or(bud, |cur| cur.min(bud)),
-            );
+        if let Some((_, bud)) = extract_periodic_dxgi_vram(line) {
+            periodic_dxgi_budgets.push(bud);
+        } else if let Some((_, bud)) = extract_legacy_v1_telemetry_vram(line) {
+            legacy_v1_budgets.push(bud);
         }
         if let Some(sh) = extract_u64_kv(line, shared_re)
             .or_else(|| extract_u64_kv(line, shared_prose_own_re))
@@ -763,6 +753,23 @@ pub fn parse_run_log(log_text: &str) -> ParsedRunLog {
         parsed.performance.source = "none".to_owned();
         parsed.performance.full_session_duration_secs = parsed.raw_log_duration_secs;
     }
+
+    // Compute steady-state median DXGI budget (discarding < 65% startup spikes on discrete >= 6 GB GPUs)
+    let gpu_hint = extract_log_gpu_physical_vram(log_text).or(fallback_gpu);
+    let (phys_vram_mb, is_discrete) = match gpu_hint {
+        Some((mb, disc)) => (Some(mb), disc),
+        None => (None, false),
+    };
+    let budget_samples = if !periodic_dxgi_budgets.is_empty() {
+        &periodic_dxgi_budgets[..]
+    } else if !is_larp_v2_log {
+        &legacy_v1_budgets[..]
+    } else {
+        &[]
+    };
+    let (steady_budget_mb, _) =
+        resolve_steady_state_dxgi_budget(budget_samples, phys_vram_mb, is_discrete);
+    parsed.memory.min_dxgi_budget_mb = steady_budget_mb;
 
     parsed
 }
@@ -1139,10 +1146,11 @@ fn downsample_mem_points(raw: Vec<MemTimePoint>, max_points: usize) -> Vec<MemTi
         let t_secs = round2(
             slice.iter().map(|p| p.t_secs).sum::<f64>() / slice.len() as f64,
         );
-        // Preserve peak usage (max) and tightest DXGI budget (min) inside each bucket so
-        // VRAM spikes and budget drops are never smoothed away.
+        // Preserve peak usage (max) and steady-state DXGI budget (median) inside each bucket so
+        // VRAM peaks are preserved while single-sample budget blips don't skew the chart line.
         let vram_used_mb = slice.iter().filter_map(|p| p.vram_used_mb).max();
-        let vram_budget_mb = slice.iter().filter_map(|p| p.vram_budget_mb).min();
+        let bucket_budgets: Vec<u64> = slice.iter().filter_map(|p| p.vram_budget_mb).collect();
+        let vram_budget_mb = median_u64_opt(&bucket_budgets);
         let shared_vram_mb = slice.iter().filter_map(|p| p.shared_vram_mb).max();
         let ram_mb = slice.iter().filter_map(|p| p.ram_mb).max();
         let commit_mb = slice.iter().filter_map(|p| p.commit_mb).max();
@@ -1162,6 +1170,16 @@ fn downsample_mem_points(raw: Vec<MemTimePoint>, max_points: usize) -> Vec<MemTi
 /// into structured header metadata, in-world summary KPIs, and downsampled time-series arrays
 /// for interactive per-run analytics charts and side-by-side run comparisons.
 pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTimeSeries {
+    parse_play_log_timeseries_with_gpu_hint(file_name, log_text, None)
+}
+
+/// Like `parse_play_log_timeseries`, with an optional `(physical_vram_mb, is_discrete)` fallback
+/// used to discard `< 65%` startup DXGI budget spikes when the log itself lacks an adapter line.
+pub fn parse_play_log_timeseries_with_gpu_hint(
+    file_name: &str,
+    log_text: &str,
+    fallback_gpu: Option<(u64, bool)>,
+) -> PlayLogTimeSeries {
     static FPS_RE: OnceLock<Regex> = OnceLock::new();
     static FT_RE: OnceLock<Regex> = OnceLock::new();
     static PREP_RE: OnceLock<Regex> = OnceLock::new();
@@ -1174,8 +1192,6 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
     static DROPPED_INDIRECT_RE: OnceLock<Regex> = OnceLock::new();
     static STREAM_BUDGET_RE: OnceLock<Regex> = OnceLock::new();
     static NONZERO_EXIT_RE: OnceLock<Regex> = OnceLock::new();
-    static DEDICATED_RE: OnceLock<Regex> = OnceLock::new();
-    static BUDGET_RE: OnceLock<Regex> = OnceLock::new();
     static SHARED_RE: OnceLock<Regex> = OnceLock::new();
     static SHARED_PROSE_OWN_RE: OnceLock<Regex> = OnceLock::new();
     static SHARED_PROSE_USED_RE: OnceLock<Regex> = OnceLock::new();
@@ -1231,11 +1247,6 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
         Regex::new(r"(?i)\bexited\s+with\s+code\s+(-?[1-9]\d*)\b")
             .expect("valid nonzero exit regex")
     });
-    let dedicated_re = DEDICATED_RE.get_or_init(|| {
-        Regex::new(r"(?i)\bdedicated_mb\s*=\s*(\d+)\b").expect("valid dedicated_mb regex")
-    });
-    let budget_re = BUDGET_RE
-        .get_or_init(|| Regex::new(r"(?i)\bbudget_mb\s*=\s*(\d+)\b").expect("valid budget_mb regex"));
     let shared_re = SHARED_RE
         .get_or_init(|| Regex::new(r"(?i)\bshared_mb\s*=\s*(\d+)\b").expect("valid shared_mb regex"));
     let shared_prose_own_re = SHARED_PROSE_OWN_RE.get_or_init(|| {
@@ -1272,6 +1283,11 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
 
     let mut raw_fps: Vec<FpsTimePoint> = Vec::new();
     let mut raw_mem: Vec<MemTimePoint> = Vec::new();
+    let mut raw_mem_periodic_budgets: Vec<Option<u64>> = Vec::new();
+    let mut raw_mem_legacy_budgets: Vec<Option<u64>> = Vec::new();
+    let mut periodic_dxgi_budgets: Vec<u64> = Vec::new();
+    let mut legacy_v1_budgets: Vec<u64> = Vec::new();
+    let mut is_larp_v2_log = false;
     let mut in_world_copies_mb: Vec<f64> = Vec::new();
 
     let mut first_log_ts: Option<f64> = None;
@@ -1405,13 +1421,23 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
         }
 
         // 2. Memory time point (VRAM used/budget, shared VRAM, RAM/working set, commit)
-        let mut vram_used: Option<u64> = extract_dedicated_in_use_mb(line, dedicated_re, budget_re)
-            .filter(|v| (16..=262_144).contains(v));
-        let mut vram_budget: Option<u64> = extract_u64_kv(line, budget_re)
-            .filter(|v| (512..=262_144).contains(v));
-        if let Some((u, b)) = extract_vram_pair(line) {
-            vram_used = Some(vram_used.map_or(u, |cur| cur.max(u)));
-            vram_budget = Some(vram_budget.map_or(b, |cur| cur.min(b)));
+        let line_lower_mem = line.to_ascii_lowercase();
+        if line_lower_mem.contains("larp_gpu") || line_lower_mem.contains("info larp:") {
+            is_larp_v2_log = true;
+        }
+        let vram_used: Option<u64> =
+            extract_dedicated_vram_used_mb(line).filter(|v| (16..=262_144).contains(v));
+        let periodic_budget: Option<u64> = extract_periodic_dxgi_vram(line).map(|(_, b)| b);
+        let legacy_budget: Option<u64> = if periodic_budget.is_none() {
+            extract_legacy_v1_telemetry_vram(line).map(|(_, b)| b)
+        } else {
+            None
+        };
+        if let Some(b) = periodic_budget {
+            periodic_dxgi_budgets.push(b);
+        }
+        if let Some(b) = legacy_budget {
+            legacy_v1_budgets.push(b);
         }
         let shared_vram: Option<u64> = extract_u64_kv(line, shared_re)
             .or_else(|| extract_u64_kv(line, shared_prose_own_re))
@@ -1428,9 +1454,6 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
             kpis.peak_dedicated_vram_mb =
                 Some(kpis.peak_dedicated_vram_mb.map_or(u, |cur| cur.max(u)));
         }
-        if let Some(b) = vram_budget {
-            kpis.min_dxgi_budget_mb = Some(kpis.min_dxgi_budget_mb.map_or(b, |cur| cur.min(b)));
-        }
         if let Some(s) = shared_vram {
             kpis.peak_shared_vram_mb = Some(kpis.peak_shared_vram_mb.map_or(s, |cur| cur.max(s)));
         }
@@ -1442,7 +1465,8 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
         }
 
         if vram_used.is_some()
-            || vram_budget.is_some()
+            || periodic_budget.is_some()
+            || legacy_budget.is_some()
             || shared_vram.is_some()
             || ram_mb.is_some()
             || commit_mb.is_some()
@@ -1453,9 +1477,15 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
                     if let Some(u) = vram_used {
                         last.vram_used_mb = Some(last.vram_used_mb.map_or(u, |cur| cur.max(u)));
                     }
-                    if let Some(b) = vram_budget {
-                        last.vram_budget_mb =
-                            Some(last.vram_budget_mb.map_or(b, |cur| cur.min(b)));
+                    if let Some(b) = periodic_budget {
+                        if let Some(slot) = raw_mem_periodic_budgets.last_mut() {
+                            *slot = Some(b);
+                        }
+                    }
+                    if let Some(b) = legacy_budget {
+                        if let Some(slot) = raw_mem_legacy_budgets.last_mut() {
+                            *slot = Some(b);
+                        }
                     }
                     if let Some(s) = shared_vram {
                         last.shared_vram_mb =
@@ -1479,11 +1509,13 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
                 raw_mem.push(MemTimePoint {
                     t_secs: t_rounded,
                     vram_used_mb: vram_used,
-                    vram_budget_mb: vram_budget,
+                    vram_budget_mb: None,
                     shared_vram_mb: shared_vram,
                     ram_mb,
                     commit_mb,
                 });
+                raw_mem_periodic_budgets.push(periodic_budget);
+                raw_mem_legacy_budgets.push(legacy_budget);
             }
         }
 
@@ -1620,6 +1652,43 @@ pub fn parse_play_log_timeseries(file_name: &str, log_text: &str) -> PlayLogTime
             ));
         }
     }
+
+    // Resolve steady-state median DXGI budget & filter < 65% startup spikes from both KPI and chart
+    let gpu_hint = extract_log_gpu_physical_vram(log_text).or(fallback_gpu);
+    let (phys_vram_mb, is_discrete) = match gpu_hint {
+        Some((mb, disc)) => (Some(mb), disc),
+        None => (None, false),
+    };
+    let use_periodic = !periodic_dxgi_budgets.is_empty();
+    let use_legacy = !use_periodic && !is_larp_v2_log && !legacy_v1_budgets.is_empty();
+    let budget_samples: &[u64] = if use_periodic {
+        &periodic_dxgi_budgets
+    } else if use_legacy {
+        &legacy_v1_budgets
+    } else {
+        &[]
+    };
+    let (steady_budget_mb, discard_below_mb) =
+        resolve_steady_state_dxgi_budget(budget_samples, phys_vram_mb, is_discrete);
+    kpis.min_dxgi_budget_mb = steady_budget_mb;
+
+    for (idx, pt) in raw_mem.iter_mut().enumerate() {
+        let raw_b = if use_periodic {
+            raw_mem_periodic_budgets.get(idx).copied().flatten()
+        } else if use_legacy {
+            raw_mem_legacy_budgets.get(idx).copied().flatten()
+        } else {
+            None
+        };
+        pt.vram_budget_mb = raw_b.filter(|&b| discard_below_mb.is_none_or(|floor| b >= floor));
+    }
+    raw_mem.retain(|p| {
+        p.vram_used_mb.is_some()
+            || p.vram_budget_mb.is_some()
+            || p.shared_vram_mb.is_some()
+            || p.ram_mb.is_some()
+            || p.commit_mb.is_some()
+    });
 
     PlayLogTimeSeries {
         metadata,
@@ -2736,7 +2805,13 @@ pub fn refresh_lab_run_metrics(record: &mut LabRunRecord, victory_home: &Path) {
     let mut parsed_log_opt: Option<ParsedRunLog> = None;
     if let Some(log_path) = record.log_path.as_deref() {
         if let Ok(content) = std::fs::read_to_string(log_path) {
-            let parsed = parse_run_log(&content);
+            let fallback_gpu = (record.hardware.vram_gb > 0).then(|| {
+                (
+                    record.hardware.vram_gb * 1024,
+                    !is_likely_integrated_gpu_name(&record.hardware.gpu),
+                )
+            });
+            let parsed = parse_run_log_with_gpu_hint(&content, fallback_gpu);
             if let Some(ref ver) = parsed.header.version {
                 if !ver.is_empty() {
                     record.minivi_version = ver.clone();
@@ -3190,7 +3265,8 @@ ERROR victory_gpu::host::dred: DRED auto-breadcrumb report captured after DXGI_E
         assert_eq!(p.performance.avg_draws_per_frame, Some(1780.0));
 
         assert_eq!(p.memory.peak_dedicated_vram_mb, Some(6540));
-        assert_eq!(p.memory.min_dxgi_budget_mb, Some(7180));
+        // Median of [7420, 7180, 7260] = 7260 (not single lowest min 7180)
+        assert_eq!(p.memory.min_dxgi_budget_mb, Some(7260));
         assert_eq!(p.memory.peak_shared_vram_mb, Some(490));
         assert_eq!(p.memory.first_private_commit_mb, Some(9800));
         assert_eq!(p.memory.last_private_commit_mb, Some(10150));
@@ -3709,8 +3785,11 @@ INFO larp: starting commit 0a1b2c3d on 32 GB RAM host
 INFO larp_gpu::host: video memory as the system counts it, at start: the card's own: budget 11400 MB, in use 1420 MB, 5700 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 120 MB
 INFO larp_gpu::host: 18.4 fps, 54.3 ms/frame (10.1 ms preparing: copies 0.1 ms 0.4 MB; 4.2 ms on the GPU; 0.1 ms copying back 0.0 MB), 6940 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; RAM 10420 MB (10.18 GiB), commit 23100 MB (22.56 GiB)
 INFO larp_gpu::host: the texture queue's room: 5315 MB in use - 120 MB free in texture blocks + 320 MB kept for card copies of title buffers + 96 MB kept for render targets = 5611 MB against a line of 13877 MB (90.0 % of a budget of 15419 MB): ok
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11100 MB, in use 8200 MB, 5700 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 320 MB
 INFO larp_gpu::host: 17.1 fps, 58.3 ms/frame (11.3 ms preparing: copies 0.0 ms 0.3 MB; 4.9 ms on the GPU; 0.0 ms copying back 0.0 MB), 7620 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; RAM 11903 MB (11.62 GiB), commit 26064 MB (25.45 GiB)
 INFO larp_gpu::host: the system changed the budget of the card's memory from 11400 MB to 10300 MB (frame 420); at the last look 8900 MB of the card's and 510 MB of the PC's shared memory were in use
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 10900 MB, in use 8600 MB, 5400 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 400 MB
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11000 MB, in use 8450 MB, 5500 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 380 MB
 INFO larp_gpu::host: 19.2 fps, 52.1 ms/frame (9.8 ms preparing: copies 0.0 ms 0.2 MB; 4.1 ms on the GPU; 0.0 ms copying back 0.0 MB), 7100 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; RAM 11500 MB (11.23 GiB), commit 25200 MB (24.61 GiB)
 ";
         let p = parse_run_log(v2_log);
@@ -3726,32 +3805,88 @@ INFO larp_gpu::host: 19.2 fps, 52.1 ms/frame (9.8 ms preparing: copies 0.0 ms 0.
         assert_eq!(p.memory.last_private_commit_mb, Some(25200));
         assert_eq!(p.memory.peak_private_commit_mb, Some(26064));
 
-        // VRAM & DXGI budget across all 3 v2.0 video memory line formats:
-        // - the card's own: budget 11400 MB, in use 1420 MB (shared 120 MB)
-        // - the texture queue's room: 5315 MB in use ... budget of 15419 MB
-        // - changed the budget ... to 10300 MB ...; at the last look 8900 MB ... (shared 510 MB)
+        // Peak dedicated VRAM tracks max in-use across valid VRAM snapshots, while DXGI budget
+        // strictly uses ONLY `video memory as the system counts it, periodic: the card's own:`
+        // (median of [11100, 10900, 11000] = 11000; ignoring `at start:`, texture queue, and
+        // `changed the budget` transient lines).
         assert_eq!(p.memory.peak_dedicated_vram_mb, Some(8900));
-        assert_eq!(p.memory.min_dxgi_budget_mb, Some(10300));
+        assert_eq!(p.memory.min_dxgi_budget_mb, Some(11000));
         assert_eq!(p.memory.peak_shared_vram_mb, Some(510));
 
-        // Individual VRAM line checks in isolation to verify each format parses on its own
-        let own_only = parse_run_log(
-            "INFO larp_gpu::host: the card's own: budget 7400 MB, in use 1850 MB\n",
+        // Non-periodic lines still record VRAM usage if applicable, but NEVER set DXGI budget
+        let start_only = parse_run_log(
+            "INFO larp_gpu::host: video memory as the system counts it, at start: the card's own: budget 7400 MB, in use 1850 MB\n",
         );
-        assert_eq!(own_only.memory.peak_dedicated_vram_mb, Some(1850));
-        assert_eq!(own_only.memory.min_dxgi_budget_mb, Some(7400));
+        assert_eq!(start_only.memory.peak_dedicated_vram_mb, Some(1850));
+        assert_eq!(start_only.memory.min_dxgi_budget_mb, None);
 
         let tex_only = parse_run_log(
             "INFO larp_gpu::host: the texture queue's room: 5315 MB in use - 120 MB free (90.0 % of a budget of 7120 MB): ok\n",
         );
         assert_eq!(tex_only.memory.peak_dedicated_vram_mb, Some(5315));
-        assert_eq!(tex_only.memory.min_dxgi_budget_mb, Some(7120));
+        assert_eq!(tex_only.memory.min_dxgi_budget_mb, None);
 
         let budget_change_only = parse_run_log(
             "INFO larp_gpu::host: changed the budget of the card's memory from 8100 MB to 6950 MB (frame 88); at the last look 6120 MB of the card's\n",
         );
         assert_eq!(budget_change_only.memory.peak_dedicated_vram_mb, Some(6120));
-        assert_eq!(budget_change_only.memory.min_dxgi_budget_mb, Some(6950));
+        assert_eq!(budget_change_only.memory.min_dxgi_budget_mb, None);
+    }
+
+    #[test]
+    fn strict_dxgi_budget_ignores_streamed_memory_and_discards_startup_spikes_on_rtx_5070() {
+        let log = "\
+# version=v2.2.0-rc.3 console=series-x build=release switches: --res 1440p --dlss quality
+2026-12-13T10:00:00.000Z INFO larp_gpu::adapter: host adapters: listed at=0 name=NVIDIA GeForce RTX 5070 vendor=0x10de dedicated_mb=12227 software=false integrated=Some(false)
+2026-12-13T10:00:00.001Z INFO larp_gpu::adapter: host adapter: the device is made on this card (set LARP_ADAPTER to override) at=0 name=NVIDIA GeForce RTX 5070 vendor=0x10de dedicated_mb=12227 why=OnlyOne
+2026-12-13T10:00:00.200Z INFO larp_gpu::host: host device: D3D12 device made adapter=NVIDIA GeForce RTX 5070 vendor=0x10de dedicated_mb=12227 luid=00000000:000167f5
+2026-12-13T10:00:01.000Z INFO larp_gpu::host: video memory as the system counts it, at start: the card's own: budget 6000 MB, in use 1200 MB, 3000 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 120 MB
+2026-12-13T10:00:02.000Z INFO larp_gpu::stream: auto stream budget: title_mb=3200 budget_mb=4915
+2026-12-13T10:00:03.000Z INFO larp_gpu::stream: streamed memory: title_mb=4100 budget_mb=4915
+2026-12-13T10:00:10.000Z INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 5200 MB, in use 4100 MB, 2600 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 200 MB
+2026-12-13T10:01:00.000Z INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11380 MB, in use 9800 MB, 5700 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 350 MB
+2026-12-13T10:02:00.000Z INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11420 MB, in use 10956 MB, 5700 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 420 MB
+2026-12-13T10:03:00.000Z INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 11400 MB, in use 10420 MB, 5700 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 390 MB
+";
+        let p = parse_run_log(log);
+        assert_eq!(p.memory.peak_dedicated_vram_mb, Some(10956));
+        // 4915 (streamed/title_mb), 6000 (at start), and 5200 (< 65% of 12227 MB = 7947 MB)
+        // must all be excluded; median of [11380, 11400, 11420] = 11400 MB.
+        assert_eq!(p.memory.min_dxgi_budget_mb, Some(11400));
+
+        let ts = parse_play_log_timeseries("minixs-play-rtx5070.log", log);
+        assert_eq!(ts.kpis.peak_dedicated_vram_mb, Some(10956));
+        assert_eq!(ts.kpis.min_dxgi_budget_mb, Some(11400));
+
+        let chart_budgets: Vec<u64> = ts
+            .mem_points
+            .iter()
+            .filter_map(|pt| pt.vram_budget_mb)
+            .collect();
+        assert_eq!(chart_budgets, vec![11380, 11420, 11400]);
+    }
+
+    #[test]
+    fn downsample_mem_points_uses_median_for_dxgi_budget_instead_of_min() {
+        let raw: Vec<MemTimePoint> = (0..9)
+            .map(|i| MemTimePoint {
+                t_secs: (i as f64) * 10.0,
+                vram_used_mb: Some(8000 + i * 100),
+                vram_budget_mb: Some(match i % 3 {
+                    0 => 10500,
+                    1 => 11200,
+                    _ => 11100,
+                }),
+                shared_vram_mb: None,
+                ram_mb: None,
+                commit_mb: None,
+            })
+            .collect();
+        let down = downsample_mem_points(raw, 3);
+        assert_eq!(down.len(), 3);
+        for pt in down {
+            assert_eq!(pt.vram_budget_mb, Some(11100));
+        }
     }
 
     #[test]
@@ -3808,7 +3943,8 @@ INFO larp_gpu::host: 19.2 fps, 52.1 ms/frame (9.8 ms preparing: copies 0.0 ms 0.
         assert_eq!(ts_v1.kpis.median_copyback_ms, Some(1.8));
         assert_eq!(ts_v1.kpis.avg_copies_mb_per_frame, Some(30.0));
         assert_eq!(ts_v1.kpis.peak_dedicated_vram_mb, Some(6540));
-        assert_eq!(ts_v1.kpis.min_dxgi_budget_mb, Some(7180));
+        // Median of [7420, 7180] = 7300
+        assert_eq!(ts_v1.kpis.min_dxgi_budget_mb, Some(7300));
         assert_eq!(ts_v1.kpis.peak_shared_vram_mb, Some(490));
         assert_eq!(ts_v1.kpis.peak_ram_mb, Some(8650));
         assert_eq!(ts_v1.kpis.peak_commit_mb, Some(10920));
@@ -3829,7 +3965,8 @@ INFO larp_gpu::host: 14.0 fps, 71.4 ms/frame (15.2 ms preparing: copies 0.1 ms 0
 INFO larp_gpu::host: the texture queue's room: 5315 MB in use - 120 MB free (90.0 % of a budget of 7400 MB): ok
 INFO larp_gpu::host: 31.0 fps, 32.3 ms/frame (7.0 ms preparing: copies 0.0 ms 0.4 MB; 5.1 ms on the GPU; 0.0 ms copying back 0.0 MB), 7500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; RAM 11200 MB (10.94 GiB), commit 25100 MB (24.51 GiB)
 INFO larp_gpu::host: 33.0 fps, 30.3 ms/frame (6.6 ms preparing: copies 0.0 ms 0.2 MB; 4.9 ms on the GPU; 0.0 ms copying back 0.0 MB), 7620 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; RAM 11903 MB (11.62 GiB), commit 26064 MB (25.45 GiB)
-INFO larp_gpu::host: the system changed the budget of the card's memory from 7400 MB to 7120 MB (frame 420); at the last look 5840 MB of the card's and 240 MB of the PC's shared memory were in use
+INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 7120 MB, in use 5840 MB, 3560 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16384 MB, in use 240 MB
+INFO larp_gpu::host: the system changed the budget of the card's memory from 7400 MB to 6400 MB (frame 420); at the last look 5800 MB of the card's and 240 MB of the PC's shared memory were in use
 WARN larp_gpu::residency: mild pressure observed
 ";
         let ts_v2 = parse_play_log_timeseries("minivi-play-v2.log", v2_log);

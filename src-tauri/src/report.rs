@@ -12,9 +12,9 @@ use crate::config::{
 };
 use crate::hardware::HardwareInfo;
 use crate::logs::{
-    analyze_log, filter_crashes_log_since, find_latest_crashes_log, newest_victory_log_path,
-    parse_log_filename_epoch_secs, read_log_for_analysis, read_log_tail, DiagnosticSeverity,
-    LogAnalysis, LogDiagnostic,
+    analyze_log, analyze_log_with_gpu_hint, filter_crashes_log_since, find_latest_crashes_log,
+    is_likely_integrated_gpu_name, newest_victory_log_path, parse_log_filename_epoch_secs,
+    read_log_for_analysis, read_log_tail, DiagnosticSeverity, LogAnalysis, LogDiagnostic,
 };
 use crate::preflight::PreflightReport;
 use crate::runner::ProcessLogLine;
@@ -152,10 +152,16 @@ pub fn generate_markdown_summary(input: &ReportInput<'_>, latest_victory_log: Op
     // the stdout capture (`session_logs`) and `minivi-play-*.log` (`latest_victory_log`):
     // prefer the authoritative runtime log for telemetry when present, and merge any extra
     // diagnostics detected only in the launcher session output.
-    let session_analysis = analyze_log(&raw_session);
+    let fallback_gpu = (input.hardware.gpu.vram_mb > 0).then(|| {
+        (
+            input.hardware.gpu.vram_mb,
+            !is_likely_integrated_gpu_name(&input.hardware.gpu.name),
+        )
+    });
+    let session_analysis = analyze_log_with_gpu_hint(&raw_session, fallback_gpu);
     let mut analysis = match latest_victory_log {
         Some(v) if !v.trim().is_empty() => {
-            let mut file_analysis = analyze_log(v);
+            let mut file_analysis = analyze_log_with_gpu_hint(v, fallback_gpu);
             let file_has_telemetry = file_analysis.fps_window_count > 0
                 || file_analysis.skipped_low_draw_windows > 0
                 || file_analysis.peak_vram_mb.is_some();
@@ -709,10 +715,16 @@ fn analyze_report_sources(
     latest_victory_log: Option<&str>,
 ) -> (LogAnalysis, Option<String>) {
     let raw_session = format_session_logs(input.session_logs);
-    let session_analysis = analyze_log(&raw_session);
+    let fallback_gpu = (input.hardware.gpu.vram_mb > 0).then(|| {
+        (
+            input.hardware.gpu.vram_mb,
+            !is_likely_integrated_gpu_name(&input.hardware.gpu.name),
+        )
+    });
+    let session_analysis = analyze_log_with_gpu_hint(&raw_session, fallback_gpu);
     let mut analysis = match latest_victory_log {
         Some(v) if !v.trim().is_empty() => {
-            let mut file_analysis = analyze_log(v);
+            let mut file_analysis = analyze_log_with_gpu_hint(v, fallback_gpu);
             let file_has_telemetry = file_analysis.fps_window_count > 0
                 || file_analysis.skipped_low_draw_windows > 0
                 || file_analysis.peak_vram_mb.is_some();

@@ -1,20 +1,21 @@
 {
-  "recommended_minivi_tag": "v2.0.2",
+  "recommended_minivi_tag": "v2.2.1",
   "global_banner": {
-    "badge": "NEW · PLAYABILITY.MINIXS.DEV",
-    "color": "blue",
+    "id": "portwatch-v221-call-20261214",
+    "badge": "MINIXS v2.2.1 \u00b7 PORTWATCH",
+    "color": "purple",
     "severity": "info",
-    "placement": "inline",
+    "placement": "top",
     "size": "normal",
-    "title": "MiniXS Playability Website is LIVE!",
-    "message": "Browse real per-GPU and per-release Playability %, RT On vs RT Off splits, and server-scrubbed run logs from official MiniXS-Launcher sessions — no login needed. Your telemetry runs automatically keep it updated!",
-    "cta_label": "Open playability.minixs.dev",
-    "cta_url": "https://playability.minixs.dev",
+    "title": "MiniXS v2.2.1 is Live \u2014 Help Submit PortWatch Reports!",
+    "message": "MiniXS v2.2.1 brings major FPS gains, RTX/RDNA ray-tracing stability, long-session VRAM leak fixes, and 6-core CPU pacing. If you're running v2.2.1 (RT On or RT Off), please submit a PortWatch report so the leaderboard reflects the new build!",
+    "cta_label": "Open PortWatch Lab",
+    "cta_url": "https://portwatch-vi.xyz/lab/",
     "secondary_tab": "lab",
-    "secondary_label": "PortWatch / Lab Runs"
+    "secondary_label": "Run Lab Benchmark"
   },
   "recalled_builds": {
-    "v2.0.0": "RT-Off overexposure and black texture bugs on v2.0.0 — please update to MiniXS v2.0.2 (0% shader cache rebuild!)."
+    "v2.0.0": "RT-Off overexposure and black texture bugs on v2.0.0 \u2014 please update to MiniXS v2.2.1."
   },
   "recalled_shas": {},
   "launcher_warnings": {}

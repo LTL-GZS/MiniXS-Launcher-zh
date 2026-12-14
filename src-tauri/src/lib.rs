@@ -60,12 +60,13 @@ use crate::hardware::{
 };
 use crate::lab_runs::{
     attach_presentmon_to_run, build_objective_report_markdown, lab_runs_file_path,
-    load_lab_runs_from, parse_play_log_timeseries, parse_run_log, refresh_lab_run_metrics,
-    save_lab_runs_to, start_lab_run, LabRunRecord, PlayLogTimeSeries,
+    load_lab_runs_from, parse_play_log_timeseries_with_gpu_hint, parse_run_log_with_gpu_hint,
+    refresh_lab_run_metrics, save_lab_runs_to, start_lab_run, LabRunRecord, PlayLogTimeSeries,
 };
 use crate::logs::{
-    analyze_log, filter_crashes_log_since, find_latest_crashes_log, list_victory_logs,
-    read_log_for_analysis, read_log_tail, LogAnalysis, LogFileSummary,
+    analyze_log_with_gpu_hint, filter_crashes_log_since, find_latest_crashes_log,
+    is_likely_integrated_gpu_name, list_victory_logs, read_log_for_analysis, read_log_tail,
+    LogAnalysis, LogFileSummary,
 };
 use crate::preflight::{
     build_requires_agility_sdk_620, ensure_v2_agility_sdk_provisioned,
@@ -2579,21 +2580,48 @@ async fn clear_stale_shader_cache(
 }
 
 #[tauri::command]
-async fn read_victory_log(path: String) -> Result<LogReadResult, String> {
+async fn read_victory_log(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<LogReadResult, String> {
+    let fallback_gpu = (state.hardware.gpu.vram_mb > 0).then(|| {
+        (
+            state.hardware.gpu.vram_mb,
+            !is_likely_integrated_gpu_name(&state.hardware.gpu.name),
+        )
+    });
     let p = Path::new(&path);
     let content = read_log_tail(p, 256 * 1024).map_err(|e| format!("{e:#}"))?;
     let full = read_log_for_analysis(p).unwrap_or_else(|_| content.clone());
-    let analysis = analyze_log(&full);
+    let analysis = analyze_log_with_gpu_hint(&full, fallback_gpu);
     Ok(LogReadResult { content, analysis })
 }
 
 #[tauri::command]
-async fn analyze_current_logs(log_text: String) -> Result<LogAnalysis, String> {
-    Ok(analyze_log(&log_text))
+async fn analyze_current_logs(
+    state: State<'_, AppState>,
+    log_text: String,
+) -> Result<LogAnalysis, String> {
+    let fallback_gpu = (state.hardware.gpu.vram_mb > 0).then(|| {
+        (
+            state.hardware.gpu.vram_mb,
+            !is_likely_integrated_gpu_name(&state.hardware.gpu.name),
+        )
+    });
+    Ok(analyze_log_with_gpu_hint(&log_text, fallback_gpu))
 }
 
 #[tauri::command]
-async fn analyze_play_log_timeseries(path: String) -> Result<PlayLogTimeSeries, String> {
+async fn analyze_play_log_timeseries(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<PlayLogTimeSeries, String> {
+    let fallback_gpu = (state.hardware.gpu.vram_mb > 0).then(|| {
+        (
+            state.hardware.gpu.vram_mb,
+            !is_likely_integrated_gpu_name(&state.hardware.gpu.name),
+        )
+    });
     let pb = PathBuf::from(path);
     tokio::task::spawn_blocking(move || {
         if !pb.is_file() {
@@ -2605,7 +2633,11 @@ async fn analyze_play_log_timeseries(path: String) -> Result<PlayLogTimeSeries, 
             .unwrap_or("minivi-play.log")
             .to_owned();
         let full = read_log_for_analysis(&pb)?;
-        Ok(parse_play_log_timeseries(&file_name, &full))
+        Ok(parse_play_log_timeseries_with_gpu_hint(
+            &file_name,
+            &full,
+            fallback_gpu,
+        ))
     })
     .await
     .map_err(|e| format!("Log analytics task error: {e}"))?
@@ -3168,7 +3200,13 @@ async fn share_performance_log(
         }
     } else {
         // Manual share from Logs tab for an arbitrary selected or newest log file
-        let parsed = parse_run_log(&raw_log);
+        let fallback_gpu = (state.hardware.gpu.vram_mb > 0).then(|| {
+            (
+                state.hardware.gpu.vram_mb,
+                !is_likely_integrated_gpu_name(&state.hardware.gpu.name),
+            )
+        });
+        let parsed = parse_run_log_with_gpu_hint(&raw_log, fallback_gpu);
         let dred = parsed.stability.dred_count as u64;
         let dev_rem = parsed.stability.device_removed_count as u64;
         let fatal = parsed.stability.fatal_error_count as u64;
